@@ -1,0 +1,13 @@
+{"version": "1.2.0",
+ "packagesDir": ".lake/packages",
+ "packages":
+ [{"type": "path",
+   "scope": "",
+   "name": "pdd_core",
+   "manifestFile": "lake-manifest.json",
+   "inherited": false,
+   "dir": "../pdd-core",
+   "configFile": "lakefile.lean"}],
+ "name": "pdd_persist",
+ "lakeDir": ".lake",
+ "fixedToolchain": false}
