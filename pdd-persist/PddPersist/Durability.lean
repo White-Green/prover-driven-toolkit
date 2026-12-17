@@ -8,12 +8,12 @@ abbrev ProcessEpochId := Nat
 inductive BootKind where
   | fresh
   | restart
-deriving DecidableEq, Repr
+deriving DecidableEq
 
 inductive TerminationKind where
   | stopped
   | crashed
-deriving DecidableEq, Repr
+deriving DecidableEq
 
 /--
 A logical execution prefix may end with pending invocations. This is the state
@@ -342,7 +342,7 @@ def EpochRefines
     (backend : Backend Op)
     (prefixBackend : PrefixBackend Op backend.PhysicalState)
     (compiler : Compiler spec Op)
-    (representation : Representation spec backend)
+    (representation : Representation spec.State backend.PhysicalState)
     (concrete : PhysicalEpoch prefixBackend)
     (logical : LogicalEpoch spec)
     : Prop :=
@@ -351,12 +351,12 @@ def EpochRefines
   ∧ concrete.termination = logical.termination
   ∧ prefixBackend.invocations concrete.execution =
       compiler.compileInvocations logical.execution.invocations
-  ∧ representation.relates
-      (prefixBackend.initial concrete.execution)
+  ∧ representation
       logical.execution.initial
-  ∧ representation.relates
-      (prefixBackend.final concrete.execution)
+      (prefixBackend.initial concrete.execution)
+  ∧ representation
       logical.execution.finalState
+      (prefixBackend.final concrete.execution)
   ∧ PrefixCompletionsAgree prefixBackend concrete.execution logical.execution
   ∧ PrefixRealTimeAgrees prefixBackend concrete.execution logical.execution
 
@@ -364,7 +364,7 @@ def LifecycleListsRefine
     (backend : Backend Op)
     (prefixBackend : PrefixBackend Op backend.PhysicalState)
     (compiler : Compiler spec Op)
-    (representation : Representation spec backend) :
+    (representation : Representation spec.State backend.PhysicalState) :
     List (PhysicalEpoch prefixBackend) ->
     List (LogicalEpoch spec) ->
     Prop
@@ -380,7 +380,7 @@ def AllPhysicalLifecyclesRefine
     (prefixBackend : PrefixBackend Op backend.PhysicalState)
     (physicalDurability : PhysicalDurabilitySpec prefixBackend)
     (compiler : Compiler spec Op)
-    (representation : Representation spec backend)
+    (representation : Representation spec.State backend.PhysicalState)
     (logicalDurability : DurabilitySpec spec.State)
     : Prop :=
   ∀ concrete,
@@ -395,19 +395,11 @@ structure DurabilityCertificate
     (prefixBackend : PrefixBackend Op backend.PhysicalState)
     (physicalDurability : PhysicalDurabilitySpec prefixBackend)
     (compiler : Compiler spec Op)
-    (representation : Representation spec backend)
+    (representation : Representation spec.State backend.PhysicalState)
     (logicalDurability : DurabilitySpec spec.State) : Prop where
   lifecycleRefinement :
     AllPhysicalLifecyclesRefine backend prefixBackend physicalDurability
       compiler representation logicalDurability
-
-theorem all_physical_lifecycles_refine
-    (certificate :
-      DurabilityCertificate backend prefixBackend physicalDurability compiler
-        representation logicalDurability) :
-    AllPhysicalLifecyclesRefine backend prefixBackend physicalDurability
-      compiler representation logicalDurability :=
-  certificate.lifecycleRefinement
 
 def physicalLifecycleSignature
     (history : List (PhysicalEpoch prefixBackend))

@@ -6,12 +6,12 @@ inductive ResponseMode where
   | query
   | fragment
   | formPost
-deriving DecidableEq, Repr
+deriving DecidableEq
 
 inductive Rendered where
   | redirect (location : String)
   | formPost (html : String)
-deriving DecidableEq, Repr
+deriving DecidableEq
 
 private def validateParameters
     (parameters : List (String × String)) : Except String Unit := do

@@ -44,9 +44,6 @@ def RuntimeConfig.profile (config : RuntimeConfig) : RuntimeProfile :=
     rollbackPolicy := .clampToLastObservation
     monotonicObservations := true }
 
-def nativeRuntimeProfile : RuntimeProfile :=
-  RuntimeConfig.profile {}
-
 structure RuntimeRequirements where
   acceptedSources : List Source
   maximumResolutionSeconds : Nat

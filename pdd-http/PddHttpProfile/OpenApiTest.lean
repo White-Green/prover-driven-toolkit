@@ -86,6 +86,45 @@ def testApplicationConfig : IO Unit := do
     fail "application HTTP config did not register its certificate binding"
   expectContains binding.file.snd "Example.Proofs.transport"
     "application HTTP binding"
+  IO.FS.withTempFile fun handle path => do
+    handle.putStr "
+openapi: 3.1.0
+paths:
+  /health:
+    get:
+      operationId: health
+      responses:
+        '204': {description: ok}
+        '400': {description: failed to read request}
+"
+    handle.flush
+    let legacy := { config with sourcePath := path }.adapterConfig
+    unless legacy.wireOutput?.isNone do fail "legacy adapter requires wire module metadata"
+    let legacyFiles ← legacy.generatedFiles
+    unless legacyFiles.map Prod.fst == [legacy.propertyObligationsPath, legacy.serverPath] do
+      fail "legacy HTTP configuration must generate exactly the property and server modules"
+    let wireProperties : WirePropertyConfig := {
+      codecNamespace := server.namespaceName, invocationType := server.applicationRequestType
+      payloadType := fun _ => "Payload", nullaryOperations := ["health"]
+      executionBinders := [{ name := "result", typeExpr := "Application.Result" }]
+      executionLocals := [], executionInput := "InputInvariant decodedReq", step := "Exec decodedReq result"
+      refinementType := "Refines", refinementApplication := "refines", contextProofs := [] }
+    let split := { config with sourcePath := path
+                               propertyObligations := { properties with wire? := some wireProperties } }.adapterConfig
+    let splitFiles ← split.generatedFiles
+    let wirePath := layout.filePath "HttpWire"
+    unless splitFiles.map Prod.fst == [wirePath, split.propertyObligationsPath, split.serverPath] do
+      fail "wire HTTP configuration must also emit its shared codec"
+    for (file, source) in splitFiles do
+      if file == split.propertyObligationsPath || file == split.serverPath then
+        expectContains source ("import " ++ layout.moduleName "HttpWire") "shared wire codec"
+      if file == split.propertyObligationsPath then
+        expectContains source "(InputInvariant decodedReq) →\n  Exec decodedReq result →\n  ∃ reply,"
+          "a successful step must produce a wire response"
+        expectContains source "responseEncodable := cert.responseEncodable"
+          "the wire certificate must carry the proof of totality"
+      if file == split.serverPath then
+        expectContains source "theorem rejectionOwned" "raw request rejection uses the real boundary"
 
 def headers (values : List (String × String)) : Std.Http.Headers :=
   Std.Http.Headers.ofList <| values.map fun (name, value) =>
@@ -421,7 +460,7 @@ components:
   expectContains generated "\"ready\" => pure .ready" "enum decoding"
 
 def testApplicationBoundaryGeneration : IO Unit := do
-  let raw ← readOpenApiYamlDocument "
+  let yaml := "
 openapi: 3.1.0
 paths:
   /items:
@@ -457,6 +496,8 @@ components:
           type: string
         secret:
           type: string
+          minLength: 3
+          maxLength: 9
     ListResponse:
       type: object
       required: [items]
@@ -466,15 +507,17 @@ components:
           items:
             type: string
 "
-  let document ←
+  let parse := fun input => do
+    let raw ← readOpenApiYamlDocument input
     match Model.parse "test-openapi.yaml" raw with
     | .ok document => pure document
     | .error message => fail s!"application boundary parsing failed: {message}"
+  let document ← parse yaml
   let requestConfig : Model.ApplicationRequestRenderConfig :=
     { imports := []
       namespaceName := "Domain"
       requestTypeName := "Request"
-      fieldOverrides := [{ name := "secret", included := false }]
+      fieldOverrides := [{ name := "secret", included := false, emitValueValidator := true }]
       extraFields := [
         { name := "authorized", typeExpr := "Bool", defaultExpr := some "false" }
       ] }
@@ -484,6 +527,25 @@ components:
     | .error message => fail s!"application request generation failed: {message}"
   expectContains request "title : String" "application request field"
   expectNotContains request "secret :" "application request exclusion"
+  expectContains request "def PostItemRequestPayload.secretValid (value : String)"
+    "excluded wire field validator"
+  expectContains request "!(value.toList.length < 3) && !(value.toList.length > 9)"
+    "wire field validator uses the request schema bounds"
+  let changed := yaml.replace "minLength: 3" "minLength: 2"
+  let changedModel ← parse changed
+  match Model.applicationRequestLean "test-openapi.yaml" requestConfig changedModel with
+  | .error message => fail message
+  | .ok generated =>
+      expectContains generated "!(value.toList.length < 2)" "updated application constraint"
+  expectContains (← generatePropertySupport changed) "secret.toList.length < 2"
+    "updated JSON constraint"
+  let objectField ← parse (yaml.replace
+    "type: string\n          minLength: 3\n          maxLength: 9"
+    "$ref: '#/components/schemas/ListResponse'")
+  match Model.applicationRequestLean "test-openapi.yaml" requestConfig objectField with
+  | .ok _ => fail "generated a scalar validator for a referenced object"
+  | .error message =>
+      expectContains message "requires a standard string or integer field" "unsupported validator shape"
   expectContains request "authorized : Bool := false" "application request extra field"
   let responseConfig : Model.ApplicationResponseRenderConfig :=
     { imports := ["Std.Http"]
@@ -518,6 +580,69 @@ components:
       unless message.contains "maps status `418`" do
         fail "application response status rejection was not specific"
 
+def testDomainSchemaDefaults : IO Unit := do
+  let yaml := "
+openapi: 3.1.0
+paths:
+  /items:
+    post:
+      operationId: postItem
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Input'}
+      responses:
+        '204': {description: ok}
+    patch:
+      operationId: patchItem
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Patch'}
+      responses:
+        '204': {description: ok}
+components:
+  schemas:
+    Patch:
+      type: object
+      properties:
+        flag: {type: boolean}
+    Input:
+      type: object
+      properties:
+        flag: {type: boolean, default: false}
+        label: {type: string, default: 'false'}
+"
+  let wire : Model.ApplicationRequestRenderConfig := { imports := [], namespaceName := "Wire" }
+  let domain : Model.ApplicationRequestRenderConfig := {
+    imports := [], namespaceName := "Domain", requestTypeName := "Request"
+    fieldOverrides := [{ name := "flag", useSchemaDefault := true },
+                       { name := "label", useSchemaDefault := true }] }
+  let parse (source : String) := do
+    let raw ← readOpenApiYamlDocument source
+    IO.ofExcept (Model.parse "defaults.yaml" raw)
+  for defaultValue in ["true", "false"] do
+    let doc ← parse (yaml.replace "boolean, default: false" ("boolean, default: " ++ defaultValue))
+    let normalized ← IO.ofExcept (Model.applicationRequestLean "defaults.yaml" domain doc)
+    let invocation ← IO.ofExcept (Model.applicationRequestLean "defaults.yaml" wire doc
+      (some { name := "toDomain", target := domain }))
+    expectContains normalized ("abbrev PostItemRequestPayload.flagDefault : Bool := " ++ defaultValue)
+      "domain value follows the schema default"
+    expectContains normalized "labelDefault : String := \"false\"" "quoted scalar remains a string"
+    expectContains invocation "flag : Option (Bool) := none" "wire input retains presence"
+    expectContains invocation "payload.flag.getD (Domain.PostItemRequestPayload.flagDefault)"
+      "projection uses the same default as domain constructors and theorems"
+    expectContains normalized "structure PatchItemRequestPayload where\n  flag : Option (Bool) := none"
+      "a different operation without a default retains presence"
+    expectContains invocation "| .patchItem payload => .patchItem { flag := payload.flag }"
+      "no fallback leaks across operations"
+  let invalid ← parse (yaml.replace "boolean, default: false" "boolean, default: 'false'")
+  match Model.applicationRequestLean "defaults.yaml" domain invalid with
+  | .ok _ => fail "accepted a quoted string as a boolean default"
+  | .error message => expectContains message "invalid or unsupported domain default" "typed default rejection"
+
 def testOperationLocalRequestFieldTypes : IO Unit := do
   let raw ← readOpenApiYamlDocument "
 openapi: 3.1.0
@@ -525,6 +650,8 @@ paths:
   /by-name:
     get:
       operationId: getByName
+      x-pdd:
+        leanStatement: {name: ByName, statement: 'key.length > 0'}
       parameters:
         - $ref: '#/components/parameters/NameKey'
       responses:
@@ -533,11 +660,20 @@ paths:
   /by-number:
     get:
       operationId: getByNumber
+      x-pdd:
+        leanStatement: {name: ByNumber, statement: 'key > 0'}
       parameters:
         - $ref: '#/components/parameters/NumberKey'
       responses:
         '204':
           description: ok
+  /health:
+    get:
+      operationId: health
+      x-pdd:
+        leanStatement: {name: Health, statement: 'request = Domain.Request.health'}
+      responses:
+        '204': {description: ok}
 components:
   parameters:
     NameKey:
@@ -575,6 +711,17 @@ components:
   expectContains generated "key : Int" "integer operation field"
   expectNotContains generated "def Request.key"
     "unsafe cross-operation projection"
+  let contracts ← IO.ofExcept <| Model.operationContractsLean "operation-local-fields.yaml"
+    { imports := [], binders := [] } config document
+  expectContains contracts "(req : Domain.GetByNameRequestPayload)" "typed string contract"
+  expectContains contracts "(req : Domain.GetByNumberRequestPayload)" "typed integer contract"
+  expectContains contracts "let key := req.key" "local OpenAPI parameter"
+  expectContains contracts "| .getByNumber payload => ByNumber payload"
+    "sum-typed request adapter"
+  expectContains contracts "| .health => Health" "nullary request adapter"
+  expectNotContains contracts "HealthRequestPayload" "nullary contract has no payload"
+  unless (← IO.ofExcept (config.nullaryOperations "operation-local-fields.yaml" document)) == ["health"] do
+    fail "domain request arity disagrees with its generated constructors"
 
 def testLeanStringEscaping : IO Unit := do
   let source := "line\n\"quoted\"\\tail"
@@ -733,14 +880,14 @@ paths:
     "transport bad-request response"
 
 def testOperationSecuritySourceGeneration : IO Unit := do
-  let generated ← generateHttpServer "
+  let yaml := "
 openapi: 3.1.0
+security:
+  - bearerAuth: []
 paths:
   /bearer:
     get:
       operationId: getBearer
-      security:
-        - bearerAuth: []
       responses:
         '204':
           description: ok
@@ -768,6 +915,15 @@ paths:
       responses:
         '204':
           description: ok
+  /optional:
+    get:
+      operationId: getOptional
+      security:
+        - {}
+        - cookieAuth: []
+      responses:
+        '204':
+          description: ok
 components:
   securitySchemes:
     bearerAuth:
@@ -778,6 +934,19 @@ components:
       in: cookie
       name: session
 "
+  let generated ← generateHttpServer yaml
+  let raw ← readOpenApiYamlDocument yaml
+  let .ok document := Model.parse "security.yaml" raw | fail "could not parse security fixture"
+  let request : Model.ApplicationRequestRenderConfig :=
+    { imports := [], namespaceName := "Domain", authenticationPredicate := some "RequiresAuth"
+      extraFields := [{ name := "credential", typeExpr := "Option String", defaultExpr := some "none"
+                        condition := .acceptsCredential, getterName := some "credential" }] }
+  let .ok domain := Model.applicationRequestLean "security.yaml" request document
+    | fail "could not generate security-aware request"
+  expectContains domain "| .getBearer _ => True" "inherited required authentication"
+  expectContains domain "| .getPublic => False" "public override without credential payload"
+  expectContains domain "| .getOptional _ => False" "anonymous alternative permits public access"
+  expectContains domain "| .getOptional payload => payload.credential" "optional credential projection"
   expectContains generated
     "| some .getBearer, headers => PddHttpProfile.Credential.fromSchemes [.bearer \"bearerAuth\"] headers"
     "bearer-only credential source"
@@ -870,7 +1039,7 @@ components:
     "pure (.text \"application/jwt\" body)"
     "JWT response media type"
   expectContains generated
-    "(\"Cache-Control\", true)"
+    "(.mk \"cache-control\", true)"
     "required response header rule"
   expectContains generated "if rule.snd then count == 1 else count <= 1"
     "response header cardinality validation"
@@ -966,22 +1135,49 @@ components:
         type: string
 " "collide as generated field" "query field collision")
 
-def testInvalidServerConfigurationRejected : IO Unit := do
-  (expectHttpServerGenerationRejected "
+def testCredentialResponseHeaders : IO Unit := do
+  let yaml := "
 openapi: 3.1.0
 paths:
   /items:
     get:
       operationId: getItems
       responses:
+        '200':
+          description: issue
+          headers:
+            Set-Cookie:
+              schema: {type: string}
+              x-pdd: {credential: issue, required: true}
         '204':
-          description: ok
-" { httpServerConfig with
-      security? := some {
-        httpSecurityConfig with
-        credentialCookieSetOperationIds := ["missingOperation"] } }
-    "unknown configured operationId"
-    "unknown configured cookie operation")
+          description: clear
+          headers:
+            Set-Cookie:
+              schema: {type: string}
+              x-pdd: {credential: clear, required: true}
+        '401':
+          description: no change
+"
+  let generated ← generateHttpServer yaml
+  expectContains generated "some .getItems, 200, some value" "issue only on the specified response"
+  expectContains generated "some .getItems, 204, _ => do" "clear only on the specified response"
+  expectContains generated "| _, _, _ => pure []" "leave other responses alone"
+  expectHttpServerGenerationRejected yaml
+    { httpServerConfig with security? := some { httpSecurityConfig with credentialCookieValueFromReleaseExpr := none } }
+    "credentialCookieValueFromReleaseExpr" "issuance needs a credential source"
+  expectModelRejected (yaml.replace "Set-Cookie:" "X-Token:")
+    "only via Set-Cookie" "reject unsupported credential clearing"
+  let issuedHeaderYaml := yaml.replace "description: issue\n          headers:\n            Set-Cookie:"
+    "description: issue\n          headers:\n            X-Renamed-Token:"
+  expectHttpServerGenerationRejected issuedHeaderYaml httpServerConfig
+    "credentialHeaderValueFromReleaseExpr" "plain credential header needs its own release projection"
+  let headerServer ← generateHttpServerWith
+    { httpServerConfig with security? := some { httpSecurityConfig with
+        credentialHeaderValueFromReleaseExpr := some "apiKeyValue" } } issuedHeaderYaml
+  expectContains headerServer
+    "| some .getItems, 200, some value => do\n      pure (headers ++ [← PddHttpProfile.Json.namedHeader (.mk \"x-renamed-token\") value])"
+    "credential uses the header name and response from the OpenAPI declaration"
+  expectContains headerServer "| _, _, _ => pure headers" "other responses omit the credential header"
 
 def testUnsupportedValidationIsRejected : IO Unit := do
   (expectModelRejected "
@@ -991,9 +1187,9 @@ components:
   schemas:
     Payload:
       type: object
-      additionalProperties: false
+      additionalProperties: {type: integer}
       properties: {}
-" "additionalProperties" "unsupported additionalProperties")
+" "additionalProperties" "unsupported schema-valued additionalProperties")
   (expectModelRejected "
 openapi: 3.1.0
 paths: {}
@@ -1205,6 +1401,26 @@ def testJsonRequestBoundary : IO Unit := do
       (headers [("Content-Type", "application/json")])
       "  ")
 
+def testBufferedHttpResponse : IO Unit := do
+  let plan : PddHttpProfile.Json.ResponsePlan :=
+    { status := .created
+      headers := [(.ofString! "X-Example", .ofString! "kept")]
+      body := some (.json (.str "雪")) }
+  let raw ← IO.ofExcept plan.toHttpResponse
+  unless raw.line.status == .created && raw.body == "\"雪\"".toUTF8 &&
+      raw.line.headers.get? .contentType == some (.ofString! "application/json") &&
+      raw.line.headers.get? (.ofString! "X-Example") == some (.ofString! "kept") do
+    fail "buffered JSON response did not preserve its status, headers and serialized UTF-8"
+  let empty ← IO.ofExcept ({ status := .noContent } : PddHttpProfile.Json.ResponsePlan).toHttpResponse
+  unless empty.body.isEmpty && empty.line.status == .noContent && (empty.line.headers.get? .contentType).isNone do
+    fail "204 must have an empty body and no inferred content type"
+  let binary : ByteArray := ⟨#[0, 255, 10]⟩
+  let data ← IO.ofExcept ({ plan with body := some (.bytes "application/octet-stream" binary) }).toHttpResponse
+  unless data.body == binary && data.line.headers.get? .contentType == some (.ofString! "application/octet-stream") do
+    fail "binary response altered its bytes or content type"
+  expectRejected "invalid response media type"
+    (({ plan with body := some (.text "invalid\r\nfield" "body") }).toHttpResponse.map fun _ => ())
+
 def testCookieRenderingBoundary : IO Unit := do
   match PddHttpProfile.Cookie.renderSetCookie "session" "valid-carrier" with
   | .ok rendered =>
@@ -1232,6 +1448,9 @@ def testResponseReleaseAmbiguity : IO Unit := do
   let cookieValue : TestRelease -> Option String
     | .cookie value => some value
     | .header _ => none
+  let headerValue : TestRelease -> Option String
+    | .header value => some value
+    | .cookie _ => none
   let releaseHeaders :
       TestRelease ->
         Except String
@@ -1245,10 +1464,12 @@ def testResponseReleaseAmbiguity : IO Unit := do
       releases := [.cookie "only", .header "header"] }
   match
       PddHttpProfile.Server.ResponseEnvelope.ofApplicationResult
-        id cookieValue releaseHeaders single with
+        id cookieValue releaseHeaders single headerValue with
   | .ok envelope =>
       unless envelope.credentialCookieValue == some "only" do
         fail "single credential release was not retained"
+      unless envelope.credentialHeaderValue == some "header" do
+        fail "header credential was not retained separately from the cookie"
   | .error message =>
       fail s!"single credential release was rejected: {message}"
   let duplicate :
@@ -1258,6 +1479,10 @@ def testResponseReleaseAmbiguity : IO Unit := do
   expectRejected "multiple credential-cookie releases"
     ((PddHttpProfile.Server.ResponseEnvelope.ofApplicationResult
       id cookieValue releaseHeaders duplicate).map fun _ => ())
+  expectRejected "multiple credential-header releases"
+    ((PddHttpProfile.Server.ResponseEnvelope.ofApplicationResult
+      id cookieValue releaseHeaders { single with releases := [.header "first", .header "second"] }
+        headerValue).map fun _ => ())
 
 def testLeanImportsAndUnknownPddExtensions : IO Unit := do
   let document ← readOpenApiYamlDocument "
@@ -1405,6 +1630,443 @@ paths:
   expectContains generated "getHealth : GetHealthPropertyTheorems"
     "second root operation property field"
 
+def testMalformedPropertyCollections : IO Unit := do
+  for malformed in ["{id: impossible, statement: False}", "False", "null"] do
+    expectModelRejected ("
+openapi: 3.1.0
+paths:
+  /items:
+    get:
+      operationId: getItems
+      x-pdd:
+        leanStatement:
+          properties: " ++ malformed ++ "
+      responses:
+        '200':
+          description: ok
+")
+      "must be a sequence" "malformed operation property collection"
+    expectModelRejected ("
+openapi: 3.1.0
+paths:
+  /items:
+    get:
+      operationId: getItems
+      responses:
+        '200':
+          description: ok
+          x-pdd:
+            properties: " ++ malformed ++ "
+")
+      "must be a sequence" "malformed response property collection"
+  let generated ← generatePropertySupport "
+openapi: 3.1.0
+paths:
+  /items:
+    get:
+      operationId: getItems
+      x-pdd:
+        leanStatement:
+          properties: []
+      responses:
+        '200':
+          description: ok
+          x-pdd:
+            properties:
+              - id: impossible
+                statement: False
+"
+  expectContains generated "getItems_response_200_impossible :" "retained response obligation"
+  expectContains generated "False" "retained false proposition"
+
+def testInlineObjectCodecBoundary : IO Unit := do
+  let nested := "
+          type: object
+          x-pdd:
+            leanType: Lean.Json
+          required: [age]
+          properties:
+            age:
+              type: integer
+              minimum: 18
+"
+  expectModelRejected ("
+openapi: 3.1.0
+paths: {}
+components:
+  schemas:
+    Payload:
+      type: object
+      required: [nested]
+      properties:
+        nested:" ++ nested)
+    "inline object" "inline object override cannot erase required fields"
+  expectModelRejected ("
+openapi: 3.1.0
+paths: {}
+components:
+  schemas:
+    Payload:
+      type: array
+      items:
+        type: object
+        x-pdd:
+          leanType: Lean.Json
+        required: [age]
+        properties:
+          age:
+            type: integer
+            minimum: 18
+")
+    "inline object" "inline array item override cannot erase constraints"
+  let generated ← generatePropertySupport "
+openapi: 3.1.0
+paths: {}
+components:
+  schemas:
+    Payload:
+      type: object
+      required: [nested]
+      properties:
+        nested:
+          $ref: '#/components/schemas/Nested'
+    Nested:
+      type: object
+      required: [age]
+      properties:
+        age:
+          type: integer
+          minimum: 18
+"
+  expectContains generated "age < 18" "referenced object retains its schema codec"
+
+/-- Compile and execute emitted source, so regressions cannot pass on substring checks alone. -/
+def checkGeneratedProgram (source : String) : IO Unit :=
+  IO.FS.withTempDir fun directory => do
+    let path := directory / "GeneratedRegression.lean"
+    IO.FS.writeFile path source
+    let output ← IO.Process.output { cmd := "lean", args := #["--run", path.toString] }
+    unless output.exitCode == 0 do
+      fail s!"generated regression failed:\n{output.stdout}\n{output.stderr}"
+
+def testWirePropertyBinders : IO Unit := do
+  let yaml := "
+openapi: 3.1.0
+paths:
+  /items/{itemId}:
+    get:
+      operationId: getItem
+      parameters:
+        - $ref: '#/components/parameters/ItemId'
+      x-pdd:
+        leanStatement:
+          properties:
+            - id: header
+              statement: 'itemId = 42 → httpResp.line.headers = httpReq.line.headers'
+      responses:
+        '200': {description: ok}
+        '400': {description: invalid parameter}
+components:
+  parameters:
+    ItemId:
+      name: itemId
+      in: path
+      required: true
+      schema: {type: integer, minimum: 1}
+"
+  let config : OpenApiPropertyObligationsRenderConfig := { failurePolicyConfig with
+    wire? := some {
+      codecNamespace := "Wire", invocationType := "Invocation", payloadType := fun _ => "Payload"
+      executionBinders := [], executionLocals := [], step := "True", refinementType := "Refines"
+      refinementApplication := "refines", contextProofs := [] }}
+  let render (source : String) := do
+    let model ← Model.read "wire.yaml" source
+    pure (Model.openApiPropertyObligationsLean "wire.yaml" config model)
+  let model ← Model.read "wire.yaml" yaml
+  let rewrite := { httpServerConfig with security? := some httpSecurityConfig }
+  match Model.openApiHttpServerLean "wire.yaml" rewrite model .wire with
+  | .ok _ => fail "wire decoder allowed a callback to overwrite a parsed path parameter"
+  | .error reason =>
+    expectContains reason "cannot rewrite decoded operation fields" "stable HTTP parameter"
+  let _ ← IO.ofExcept (Model.openApiHttpServerLean "wire.yaml" rewrite model .complete)
+  match ← render yaml with
+  | .error e => fail e
+  | .ok code =>
+    expectContains code "(wireReq : Std.Http.Request String)" "raw input used to prove the typed request"
+    expectContains code "(wireResp : Std.Http.Response ByteArray)" "raw output used to prove the typed response"
+    expectContains code "let httpReq : Std.Http.Request Unit" "no declared request body"
+    expectContains code "let httpResp : Std.Http.Response Wire.getItemResponseBody" "operation-level response body"
+    expectContains code "let itemId := payload.itemId" "parameter comes from the decoded operation"
+    expectContains code "getItemParseRequestParams wireReq.line.uri = .ok requestParams"
+      "successful execution proves the actual parameter parse"
+    expectContains code "httpResp.line.headers = httpReq.line.headers" "wire headers stay accessible in the property"
+  match ← render (yaml.replace "itemId" "httpReq") with
+  | .ok _ => fail "ambiguous wire request/parameter name was accepted"
+  | .error e => expectContains e "ambiguous OpenAPI theorem binder" "parameter name collision"
+  let health ← Model.read "health.yaml" "
+openapi: 3.1.0
+paths:
+  /health:
+    get:
+      operationId: getHealth
+      x-pdd:
+        leanStatement:
+          properties:
+            - id: healthy
+              statement: 'httpResp.line.status = Std.Http.Status.ok'
+      responses:
+        '200': {description: ok}
+"
+  let healthConfig := { config with wire? := config.wire?.map fun w => { w with nullaryOperations := ["getHealth"] } }
+  match Model.openApiPropertyObligationsLean "health.yaml" healthConfig health with
+  | .error e => fail e
+  | .ok code =>
+    expectContains code "let decodedReq := Invocation.getHealth\n" "public operation with no fields"
+    if code.contains "Invocation.getHealth payload" then fail "nullary operation received a payload"
+  let shapes ← Model.read "shapes.yaml" "
+openapi: 3.1.0
+paths:
+  /items:
+    post:
+      operationId: postItem
+      x-pdd:
+        leanStatement:
+          rejections:
+            - id: malformed-json
+              when: 'raw.body = \"[\"'
+          properties:
+            - id: shape
+              statement: 'httpReq.body.value = 7 → httpResp.line.status = Std.Http.Status.created'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Alias'}
+      responses:
+        '201':
+          description: item
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Alias'}
+          x-pdd:
+            properties:
+              - id: value
+                binders:
+                  witness: '{ n : Int // n = httpReq.body.value + httpResp.body.value }'
+                assumptions: ['0 ≤ witness.val']
+                statement: 'witness.val = httpReq.body.value + httpResp.body.value'
+        '202':
+          description: message
+          content:
+            text/plain:
+              schema: {$ref: '#/components/schemas/Message'}
+        '204':
+          description: empty
+          x-pdd:
+            properties:
+              - id: empty
+                statement: 'httpResp.body = ()'
+        '400': {description: malformed input}
+components:
+  schemas:
+    Alias:
+      type: object
+      x-pdd: {leanType: Domain}
+      required: [value]
+      properties:
+        value: {type: integer}
+    Message: {type: string}
+"
+  let domainResponsePayload := fun (_ : String) (status : Nat) (source : String) =>
+    (if status == 201 then "DomainResponse.item? " else "DomainResponse.message? ") ++ source
+  let resultBinder : OpenApiBinder := { name := "result", typeExpr := "PddCore.ApplicationResult DomainResponse Release" }
+  let shapeConfig : OpenApiPropertyObligationsRenderConfig := {
+    config with
+    namespaceName := "Shapes"
+    endpointIdType := "EndpointId"
+    runtimeFailureType := none
+    domainContext := { binders := [{ name := "decodedReq", typeExpr := "ApplicationRequest" }, resultBinder], assumptions := [] }
+    operationBindingConfig := { generatedNamespace := "Shapes", httpRequestExpr := "decodedReq", responseExpr := "result.response" }
+    bodyRenderConfig := {
+      httpRequestType := "ApplicationRequest", responseType := "DomainResponse"
+      requestSourceExpr := "httpReq", responseSourceExpr := "response"
+      requestPayloadExpr? := some fun _ source => "match " ++ source ++ " with | .postItem payload => some payload"
+      responsePayloadExpr? := some domainResponsePayload }
+    responseStatusToNatExpr := "httpResp.line.status.toCode.toNat"
+    wire? := config.wire?.map fun w => { w with invocationType := "ApplicationRequest", executionBinders := [resultBinder], refinementType := "True" } }
+  let properties ← IO.ofExcept (Model.openApiPropertyObligationsLean "shapes.yaml" shapeConfig shapes (some "Wire"))
+  expectContains properties "postItem_reject_malformed_jsonObligation : Prop :=\n  ∀ (raw : Std.Http.Request String),"
+    "input rejection has only a raw request binder"
+  expectContains properties "PddHttpProfile.Server.RejectsBadRequest Wire.httpRequestFromStd raw"
+    "input rejection links the actual request decoder and reply"
+  match Model.openApiPropertyObligationsLean "shapes.yaml" { shapeConfig with wire? := none } shapes with
+  | .ok _ => fail "raw rejection obligation disappeared without a wire codec"
+  | .error message => expectContains message "require the HTTP wire codec" "unsupported raw rejection"
+  expectContains properties "let httpReq : Std.Http.Request postItemRequestBody" "schema-typed request"
+  expectContains properties "let httpResp : Std.Http.Response postItemResponse201Body" "status-specific response"
+  expectContains properties "let httpResp : Std.Http.Response Unit" "no-content response"
+  expectContains properties "postItemDecodeRequestBody wireReq.body = .ok requestBody" "exact request decoder result"
+  let server := { httpServerConfig with
+    namespaceName := "Wire"
+    openApiPropertiesNamespace := "Shapes"
+    security? := none
+    endpointIdType := "EndpointId"
+    headersFromReleaseExpr := "fun _ => pure []"
+    responsePayloadExpr? := some domainResponsePayload }
+  let generated ← IO.ofExcept (Model.openApiHttpServerLean "shapes.yaml" server shapes .wire)
+  let fixture := "
+structure Domain where
+  value : Int
+  extra : Int := 17
+structure Payload where
+  value : Int
+inductive EndpointId where | postItem
+inductive ApplicationRequest where | postItem (payload : Payload)
+def ApplicationRequest.mkPostItem (value : Int) : ApplicationRequest := .postItem { value }
+inductive DomainResponse where | item (body : Domain) | message (body : String) | empty
+def DomainResponse.item? : DomainResponse → Option Domain | .item body => some body | _ => none
+def DomainResponse.message? : DomainResponse → Option String | .message body => some body | _ => none
+abbrev Release := Unit
+abbrev HttpRequest := Std.Http.Request (Option ApplicationRequest)
+abbrev HttpResponse := Std.Http.Response (Option DomainResponse)
+def encodeResponse (response : DomainResponse) : HttpResponse :=
+  let status : Std.Http.Status := match response with | .item _ => .created | .message _ => .accepted | .empty => .noContent
+  { line := { status }, body := some response }
+def failureResponse (status : Std.Http.Status) : HttpResponse := { line := { status }, body := none }
+"
+  -- Compile the certificate bridge along with the actual codec. In particular
+  -- `witness`'s type depends on *both* schema bodies, which are only available
+  -- after selecting the response status and projecting the rendered entity.
+  let declarations := (properties.splitOn "\n").dropWhile (· != "namespace Shapes")
+  if declarations.isEmpty then fail "missing generated shape obligations"
+  checkGeneratedProgram <| generated.replace "namespace Shapes" (fixture ++ "\nnamespace Shapes") ++
+    String.intercalate "\n" declarations ++ "
+def main : IO Unit := do
+  let parsed ← IO.ofExcept (Wire.postItemDecodeRequestBody \"{\\\"value\\\":7,\\\"extra\\\":99}\")
+  unless parsed.value == 7 && parsed.extra == 17 do throw (IO.userError \"non-schema field came from input\")
+  for response in [DomainResponse.item parsed, .message \"later\", .empty] do
+    let raw ← IO.ofExcept <| Wire.encodeHttpResponse (some .postItem) { response, releases := [] }
+    let body := Wire.postItemResponseBodyOf response raw
+    let encoded ← IO.ofExcept <| Wire.postItemResponseBodyBytes body
+    unless encoded == raw.body do throw (IO.userError \"typed and sent body differ\")
+    match body, response with
+    | .status201 item, .item _ => unless item.value == 7 do throw (IO.userError \"wrong JSON body\")
+    | .status202 message, .message _ => unless message == \"later\" do throw (IO.userError \"wrong text body\")
+    | .empty, .empty => unless raw.body.isEmpty do throw (IO.userError \"unexpected entity\")
+    | _, _ => throw (IO.userError \"wrong status-specific body constructor\")
+"
+
+def testWirePresenceAndPathRuntime : IO Unit := do
+  let querySource ← generateHttpServer "
+openapi: 3.1.0
+paths:
+  /items:
+    get:
+      operationId: getItems
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: ok
+components:
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        x-pdd:
+          defaultExpr: '10'
+"
+  expectContains querySource "defaultedQueryAs query \"limit\" false (10)"
+    "optional default query generation"
+  let defaulted : OpenApiGeneratedField :=
+    { sourceName := "limit"
+      leanName := "limit"
+      baseType := "Count"
+      typeExpr := "Count"
+      defaultExpr := some "10"
+      presence := .defaulted "10"
+      constraints := { kind := .integer, minimum := some 1 } }
+  let optional : OpenApiGeneratedField :=
+    { defaulted with
+      typeExpr := "MaybeCount"
+      defaultExpr := some "none"
+      presence := .optional }
+  let required : OpenApiGeneratedField :=
+    { defaulted with
+      baseType := "Option Int"
+      typeExpr := "Option Int"
+      defaultExpr := none
+      presence := .required
+      constraints := {} }
+  let queryFunction (name : String) (field : OpenApiGeneratedField) :=
+    "def " ++ name ++ " (query : Std.Http.URI.Query) : Except String (" ++ field.typeExpr ++ ") := do\n" ++
+      openApiQueryParserLine field ++ openApiQueryValidateFieldLean field ++
+      "  pure limit\n\n"
+  let paths := ["/", "/a%20b//", "/items/", "/%7Bid%7D/{id}//", "/caf%C3%A9/{id}",
+    "/todos/{id}", "/todos/recent"]
+  let endpoints ← paths.zipIdx |>.mapM fun (source, index) => do
+    let path ← match PathTemplate.parse source with
+      | .ok path => pure path
+      | .error message => fail message
+    pure ({ path
+            methodName := "get"
+            operationId := "route" ++ toString index } : OpenApiEndpointOperation)
+  let routeSource ← match openApiHttpPathDefinitionsLeanFromEndpoints "paths.yaml" {} endpoints with
+    | .ok source => pure source
+    | .error message => fail message
+  for (a,b) in [("/x/{a}", "/x/{b}"), ("/{x}/foo", "/bar/{y}")] do
+    let left ← IO.ofExcept (PathTemplate.parse a)
+    let right ← IO.ofExcept (PathTemplate.parse b)
+    for pair in [[left, right], [right, left]] do
+      match openApiHttpPathDefinitionsLeanFromEndpoints "paths.yaml" {}
+          (pair.zipIdx.map fun (p,i) => ⟨p,"get",s!"route{i}"⟩) with
+      | .ok _ => fail "accepted ambiguous HTTP paths"
+      | .error message =>
+        expectContains message a "first ambiguous path"
+        expectContains message b "second ambiguous path"
+  for bad in ["/items?admin=true", "/{id", "/x{id}", "/{a/b}", "/bad%ZZ"] do
+    match PathTemplate.parse bad with
+    | .error _ => pure ()
+    | .ok _ => fail s!"accepted malformed URI template {bad}"
+  let endpointIds := "inductive EndpointId where\n" ++
+    String.join (endpoints.map fun endpoint => "  | " ++ endpoint.operationId ++ "\n")
+  checkGeneratedProgram <|
+    "import PddHttpProfile.JsonServer\n\nabbrev Count := Int\nabbrev MaybeCount := Option Count\n" ++
+    queryFunction "readDefaulted" defaulted ++ queryFunction "readOptional" optional ++
+    queryFunction "readRequiredOption" required ++ endpointIds ++ routeSource ++ "
+def require (ok : Bool) (message : String) : IO Unit :=
+  unless ok do throw (IO.userError message)
+def rejected : Except String α → Bool
+  | .error _ => true
+  | .ok _ => false
+def returns [BEq α] (result : Except String α) (expected : α) : Bool :=
+  match result with
+  | .ok actual => actual == expected
+  | .error _ => false
+def main : IO Unit := do
+  let query (path : String) := (Std.Http.RequestTarget.parse! path).query
+  require (returns (readDefaulted (query \"/\")) 10) \"missing defaulted parameter\"
+  require (returns (readDefaulted (query \"/?limit=7\")) 7) \"present defaulted parameter\"
+  require (rejected (readDefaulted (query \"/?limit=0\"))) \"default bypassed constraint\"
+  require (rejected (readDefaulted (query \"/?limit=oops\"))) \"malformed input used default\"
+  require (rejected (readDefaulted (query \"/?limit=1&limit=2\"))) \"duplicate input used default\"
+  require (returns (readOptional (query \"/\")) none) \"optional alias became required\"
+  require (returns (readOptional (query \"/?limit=7\")) (some 7)) \"optional alias lost value\"
+  require (rejected (readRequiredOption (query \"/\"))) \"required Option became optional\"
+  for wire in [\"/\", \"/a%20b//\", \"/items/\", \"/%7Bid%7D/value//\", \"/caf%C3%A9/x%2Fy\"] do
+    let target := Std.Http.RequestTarget.parse! wire
+    let some decoded := decodeHttpPath target
+      | throw (IO.userError (\"route did not match: \" ++ wire))
+    require (toString ((encodeHttpPath decoded).path) == wire) (\"route changed URI: \" ++ wire)
+  require (decodeHttpPath (Std.Http.RequestTarget.parse! \"/items\")).isNone \"trailing slash was erased\"
+  require (decodeHttpPath (Std.Http.RequestTarget.parse! \"/todos/recent\") == some .todosRecent) \"literal shadowed\"
+  require (decodeHttpPath (Std.Http.RequestTarget.parse! \"/todos/3\") == some (.todosById \"3\")) \"parameter lost\"
+"
+
 def run : IO Unit := do
   testApplicationConfig
   testCredentialSourceParsing
@@ -1413,6 +2075,7 @@ def run : IO Unit := do
   testEnumWireValues
   testOverriddenSchemaUsesNamedCodec
   testApplicationBoundaryGeneration
+  testDomainSchemaDefaults
   testOperationLocalRequestFieldTypes
   testLeanStringEscaping
   testInvalidHttpPathRejected
@@ -1428,7 +2091,7 @@ def run : IO Unit := do
   testMissingSecurityAdapterRejected
   testUnsupportedSecurityCompositionRejected
   testGeneratedParameterCollisionRejected
-  testInvalidServerConfigurationRejected
+  testCredentialResponseHeaders
   testUnsupportedValidationIsRejected
   testServerErrorRequiresFailureCondition
   testFailurePolicyGeneration
@@ -1438,6 +2101,7 @@ def run : IO Unit := do
   testOptionalJsonWireSemantics
   testDuplicateQueryIsRejected
   testJsonRequestBoundary
+  testBufferedHttpResponse
   testCookieRenderingBoundary
   testResponseReleaseAmbiguity
   testLeanImportsAndUnknownPddExtensions
@@ -1445,6 +2109,10 @@ def run : IO Unit := do
   testUnsupportedSchemaKeyIsRejected
   testMissingPropertyStatementIsRejected
   testPropertyTheoremsAreGroupedByOperation
+  testMalformedPropertyCollections
+  testInlineObjectCodecBoundary
+  testWirePresenceAndPathRuntime
+  testWirePropertyBinders
 
 end PddHttpProfile.OpenApiTest
 

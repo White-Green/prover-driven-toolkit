@@ -71,9 +71,6 @@ def verifyPassword (password : String) (stored : PasswordHash) : Bool :=
 def carrierVerifier (carrier : String) : String :=
   PddCrypto.Encoding.encodeHex (sha256 carrier.toUTF8)
 
-def natOfBigEndian (bytes : ByteArray) : Nat :=
-  bytes.data.foldl (fun value byte => value * 256 + byte.toNat) 0
-
 private def natToFixedBigEndianList : Nat -> Nat -> List UInt8
   | 0, _ => []
   | size + 1, value =>
@@ -129,9 +126,9 @@ def rsaSha256SignatureValid
     match emsaPkcs1v15Sha256 key.modulus.size message with
     | none => false
     | some expected =>
-        let modulus := natOfBigEndian key.modulus
-        let exponent := natOfBigEndian key.exponent
-        let encodedSignature := natOfBigEndian signature
+        let modulus := unsignedBigEndianNat key.modulus
+        let exponent := unsignedBigEndianNat key.exponent
+        let encodedSignature := unsignedBigEndianNat signature
         modulus > 0 && exponent > 1 && encodedSignature < modulus &&
           natToFixedBigEndian key.modulus.size
             (modPow encodedSignature exponent modulus) == expected

@@ -1,6 +1,7 @@
 import L4YAML.Parser.Composition
 import L4YAML.Spec.Types
 import PddCore.Basic
+import Std.Http.Data.URI
 
 namespace PddHttpProfile
 
@@ -12,11 +13,6 @@ namespace Value
 
 def asString? (value : OpenApiYaml) : Option String :=
   L4YAML.YamlValue.asString? value
-
-def asSequence? (value : OpenApiYaml) : Option (List OpenApiYaml) :=
-  match L4YAML.YamlValue.asArray? value with
-  | some items => some items.toList
-  | none => none
 
 def get? (value : OpenApiYaml) (key : String) : Option OpenApiYaml :=
   L4YAML.YamlValue.lookup? value key
@@ -32,11 +28,6 @@ def stringAt? (value : OpenApiYaml) (path : List String) : Option String :=
   match getPath? value path with
   | some child => child.asString?
   | _ => none
-
-def sequenceAt (value : OpenApiYaml) (path : List String) : List OpenApiYaml :=
-  match getPath? value path with
-  | some child => (asSequence? child).getD []
-  | _ => []
 
 end Value
 
@@ -87,6 +78,26 @@ structure OperationBodyRenderConfig where
   /-- Extracts an operation/status-local payload from a tagged response source. -/
   responsePayloadExpr? : Option (String → Nat → String → String) := none
 
+/-- Domain-specific witnesses that connect a runtime step with the HTTP codec.
+Execution expressions can use `wireReq` (buffered request) and `wireResp`
+(encoded response). In a property written in OpenAPI, `httpReq` and `httpResp`
+instead carry the schema types selected by its operation and response status. -/
+structure WirePropertyConfig where
+  codecNamespace : String
+  invocationType : String
+  payloadType : String → String
+  nullaryOperations : List String := []
+  executionBinders : List OpenApiBinder
+  executionLocals : List (String × String)
+  /-- Reachability of the input state and effect material. The encoding
+  obligation never assumes a response was produced by the HTTP codec. -/
+  executionInput : String := "True"
+  step : String
+  refinementType : String
+  refinementApplication : String
+  /-- Proofs for the application's contextual assumptions, in binder order. -/
+  contextProofs : List String
+
 structure OpenApiPropertyObligationsRenderConfig where
   imports : List String
   namespaceName : String
@@ -103,6 +114,7 @@ structure OpenApiPropertyObligationsRenderConfig where
   runtimeFailureType : Option String := none
   failureAllowedDefinitionName : String := "RuntimeFailureResponseAllowed"
   failurePolicyDefinitionName : String := "RuntimeFailureResponsePolicy"
+  wire? : Option WirePropertyConfig := none
 
 def readOpenApiYamlDocument (yaml : String) : IO OpenApiYaml := do
   match parseDocument yaml with
@@ -111,9 +123,6 @@ def readOpenApiYamlDocument (yaml : String) : IO OpenApiYaml := do
 
 def openApiYamlStringAt? (value : OpenApiYaml) (path : List String) : Option String :=
   Value.stringAt? value path
-
-def openApiYamlSequenceAt (value : OpenApiYaml) (path : List String) : List OpenApiYaml :=
-  Value.sequenceAt value path
 
 def isAsciiDigit (char : Char) : Bool :=
   '0' <= char && char <= '9'
@@ -242,7 +251,7 @@ inductive OpenApiFieldKind where
   | integer
   | array
   | other
-deriving DecidableEq, Repr
+deriving DecidableEq
 
 structure OpenApiFieldConstraints where
   kind : OpenApiFieldKind := .other
@@ -254,7 +263,14 @@ structure OpenApiFieldConstraints where
   maxLength : Option Nat := none
   minItems : Option Nat := none
   maxItems : Option Nat := none
-deriving Repr
+deriving DecidableEq
+
+/-- Wire presence is independent of the Lean type chosen for the payload. -/
+inductive FieldPresence where
+  | required
+  | optional
+  | defaulted (expression : String)
+deriving DecidableEq
 
 structure OpenApiGeneratedField where
   sourceName : String
@@ -262,7 +278,10 @@ structure OpenApiGeneratedField where
   baseType : String
   typeExpr : String
   defaultExpr : Option String
+  presence : FieldPresence
   constraints : OpenApiFieldConstraints
+  /-- A standard schema default selected for domain normalization only. -/
+  domainDefault : Option String := none
 
 def openApiFieldDefinition (field : OpenApiGeneratedField) : String :=
   let defaultText :=
@@ -276,22 +295,6 @@ def openApiObjectDerivingClause : String :=
 
 def openApiEnumDerivingClause : String :=
   "deriving DecidableEq, Repr, BEq\n\n"
-
-def openApiEnumJsonInstancesLean
-    (typeName : String)
-    (entries : List (String × String))
-    : String :=
-  "instance : Lean.ToJson " ++ typeName ++ " where\n" ++
-  "  toJson\n" ++
-  String.join (entries.map fun entry =>
-    "    | ." ++ entry.snd ++ " => Lean.Json.str " ++ leanStringLiteral entry.fst ++ "\n") ++
-  "\ninstance : Lean.FromJson " ++ typeName ++ " where\n" ++
-  "  fromJson? json := do\n" ++
-  "    let value ← json.getStr?\n" ++
-  "    match value with\n" ++
-  String.join (entries.map fun entry =>
-    "    | " ++ leanStringLiteral entry.fst ++ " => pure ." ++ entry.snd ++ "\n") ++
-  "    | _ => throw (\"invalid " ++ typeName ++ " value `\" ++ value ++ \"`\")\n\n"
 
 def openApiEnumNamedJsonCodecsLean
     (typeName toJsonName fromJsonName : String)
@@ -310,7 +313,7 @@ def openApiEnumNamedJsonCodecsLean
 
 def openApiJsonObjectPairsLean (fields : List OpenApiGeneratedField) : String :=
   let fragments := fields.map fun field =>
-    if "Option ".isPrefixOf field.typeExpr then
+    if field.presence == .optional then
       "(match value." ++ field.leanName ++ " with\n" ++
       "      | none => []\n" ++
       "      | some fieldValue => [(" ++ leanStringLiteral field.sourceName ++
@@ -325,7 +328,7 @@ def openApiJsonObjectPairsLean (fields : List OpenApiGeneratedField) : String :=
         first
 
 def openApiJsonReadFieldLean (field : OpenApiGeneratedField) : String :=
-  if "Option ".isPrefixOf field.typeExpr then
+  if field.presence == .optional then
     "    let " ++ field.leanName ++ " : " ++ field.typeExpr ++ " ←\n" ++
     "      match object.get? " ++ leanStringLiteral field.sourceName ++ " with\n" ++
     "      | none => pure none\n" ++
@@ -333,8 +336,8 @@ def openApiJsonReadFieldLean (field : OpenApiGeneratedField) : String :=
       leanStringLiteral ("field `" ++ field.sourceName ++ "` must not be null") ++ "\n" ++
     "      | some value => some <$> " ++
       "(Lean.fromJson? value : Except String (" ++ field.baseType ++ "))\n"
-  else match field.defaultExpr with
-  | some defaultExpr =>
+  else match field.presence with
+  | .defaulted defaultExpr =>
       "    let " ++ field.leanName ++ " : " ++ field.typeExpr ++ " ←\n" ++
       "      match object.get? " ++ leanStringLiteral field.sourceName ++ " with\n" ++
       "      | none => pure (" ++ defaultExpr ++ ")\n" ++
@@ -342,7 +345,7 @@ def openApiJsonReadFieldLean (field : OpenApiGeneratedField) : String :=
         leanStringLiteral ("field `" ++ field.sourceName ++ "` must not be null") ++ "\n" ++
       "      | some value => " ++
         "(Lean.fromJson? value : Except String (" ++ field.typeExpr ++ "))\n"
-  | none =>
+  | _ =>
       "    let " ++ field.leanName ++ " : " ++ field.typeExpr ++
         " ← (Lean.fromJson? (← json.getObjVal? " ++
         leanStringLiteral field.sourceName ++ ") : Except String (" ++
@@ -407,30 +410,32 @@ def openApiValidationChecksLean
     indent ++ "  throw " ++ leanStringLiteral check.snd ++ "\n"
 
 def openApiJsonValidateFieldLean (field : OpenApiGeneratedField) : String :=
-  if "Option ".isPrefixOf field.typeExpr then
+  if field.presence == .optional then
     let checks := openApiConstraintChecks field "value"
     if checks.isEmpty then
       ""
     else
       "    let _ : Unit ←\n" ++
       "      match (" ++ field.leanName ++ " : " ++ field.typeExpr ++ ") with\n" ++
-      "      | some value =>\n" ++
+      "      | some value => do\n" ++
       openApiValidationChecksLean "          " checks ++
+      "          pure ()\n" ++
       "      | none => pure ()\n"
   else
     openApiValidationChecksLean "    "
       (openApiConstraintChecks field field.leanName)
 
 def openApiQueryValidateFieldLean (field : OpenApiGeneratedField) : String :=
-  if "Option ".isPrefixOf field.typeExpr then
+  if field.presence == .optional then
     let checks := openApiConstraintChecks field "value"
     if checks.isEmpty then
       ""
     else
       "  let _ : Unit ←\n" ++
       "    match (" ++ field.leanName ++ " : " ++ field.typeExpr ++ ") with\n" ++
-      "    | some value =>\n" ++
+      "    | some value => do\n" ++
       openApiValidationChecksLean "        " checks ++
+      "        pure ()\n" ++
       "    | none => pure ()\n"
   else
     openApiValidationChecksLean "  "
@@ -444,12 +449,18 @@ def openApiObjectLiteralFromLocalFields (fields : List OpenApiGeneratedField) : 
       (fields.map fun field => field.leanName ++ " := " ++ field.leanName) ++ " }"
 
 def openApiFromJsonObjectBindingLean (fields : List OpenApiGeneratedField) : String :=
-  if fields.any (fun field => field.defaultExpr.isSome) then
+  if fields.any (fun field => field.presence != .required) then
     "    let object ← json.getObj?\n"
   else if fields.isEmpty then
     "    let _ ← json.getObj?\n"
   else
     ""
+
+/-- Validate each field immediately. Rejection of a malformed field never
+depends on the values or parseability of subsequent optional fields. -/
+private def decodeJsonFields (fields : List OpenApiGeneratedField) : String :=
+  String.join <| fields.map fun field =>
+    openApiJsonReadFieldLean field ++ openApiJsonValidateFieldLean field
 
 def openApiObjectJsonInstancesLean (typeName : String) (fields : List OpenApiGeneratedField) : String :=
   "instance : Lean.ToJson " ++ typeName ++ " where\n" ++
@@ -458,8 +469,7 @@ def openApiObjectJsonInstancesLean (typeName : String) (fields : List OpenApiGen
   "instance : Lean.FromJson " ++ typeName ++ " where\n" ++
   "  fromJson? json := do\n" ++
   openApiFromJsonObjectBindingLean fields ++
-  String.join (fields.map openApiJsonReadFieldLean) ++
-  String.join (fields.map openApiJsonValidateFieldLean) ++
+  decodeJsonFields fields ++
   "    pure " ++ openApiObjectLiteralFromLocalFields fields ++ "\n\n"
 
 def openApiLocalToJsonInstancesLean
@@ -474,10 +484,26 @@ def openApiLocalFromJsonInstancesLean
     "  let _ : Lean.FromJson " ++ schemaBodyTypeName schemaName ++ " :=\n" ++
     "    { fromJson? := " ++ schemaBodyFromJsonName schemaName ++ " }\n"
 
+structure ObjectConstraints where
+  additionalProperties : Bool := true
+  minProperties : Nat := 0
+
+private def objectChecks (fields : List OpenApiGeneratedField) (checks : ObjectConstraints) : String :=
+  if checks.additionalProperties && checks.minProperties == 0 then "" else
+  let names := String.intercalate ", " (fields.map (leanStringLiteral ·.sourceName))
+  "    let entries ← json.getObj?\n" ++
+  (if checks.additionalProperties then "" else
+    "    for (name, _) in entries.toList do\n" ++
+    "      unless ([" ++ names ++ "] : List String).contains name do\n" ++
+    "        throw (\"unknown field \" ++ name)\n") ++
+  (if checks.minProperties == 0 then "" else
+    "    if entries.size < " ++ toString checks.minProperties ++
+    " then throw \"object has fewer than minProperties fields\"\n")
+
 def openApiObjectNamedJsonCodecsLean
     (typeName toJsonName fromJsonName : String)
     (fields : List OpenApiGeneratedField)
-    (localCodecSchemas : List String) : String :=
+    (localCodecSchemas : List String) (checks : ObjectConstraints := {}) : String :=
   "def " ++ toJsonName ++ " (value : " ++ typeName ++ ") : Lean.Json :=\n" ++
   openApiLocalToJsonInstancesLean localCodecSchemas ++
   "  Lean.Json.mkObj (" ++ openApiJsonObjectPairsLean fields ++ ")\n\n" ++
@@ -486,8 +512,7 @@ def openApiObjectNamedJsonCodecsLean
   openApiLocalFromJsonInstancesLean localCodecSchemas ++
   "  let decoded : " ++ typeName ++ " ← (do\n" ++
   openApiFromJsonObjectBindingLean fields ++
-  String.join (fields.map openApiJsonReadFieldLean) ++
-  String.join (fields.map openApiJsonValidateFieldLean) ++
+  decodeJsonFields fields ++ objectChecks fields checks ++
   "    pure " ++ openApiObjectLiteralFromLocalFields fields ++ "\n" ++
   "  )\n" ++
   "  pure decoded\n\n"
@@ -612,11 +637,110 @@ def openApiPropertyDefinition (property : OpenApiProperty) : String :=
 def openApiPropertyTheoremField (property : OpenApiProperty) : String :=
   "  " ++ openApiPropertyName property ++ " : " ++ openApiPropertyName property ++ "\n"
 
+/-- A literal retains its URI encoding; a template parameter is a separate syntax node. -/
+inductive PathTemplateSegment where
+  | literal (value : Std.Http.URI.EncodedSegment)
+  | parameter (name : String)
+
+structure PathTemplate where
+  private mk ::
+  source : String
+  segments : List PathTemplateSegment
+
+namespace PathTemplate
+
+private def freshMarker (source : String) : Nat → String → String
+  | 0, markerPrefix => markerPrefix
+  | fuel + 1, markerPrefix =>
+      if source.contains markerPrefix then freshMarker source fuel (markerPrefix ++ "x")
+      else markerPrefix
+
+/-- Lex only the template holes; Std.Http owns all URI parsing and percent encoding. -/
+def parse (source : String) : Except String PathTemplate := do
+  unless source.startsWith "/" do throw "must start with `/`"
+  let markerPrefix := freshMarker source (source.length + 1) "pdd-path-parameter"
+  let mut encoded := ""
+  let mut parameter : Option String := none
+  let mut holes : List (String × String) := []
+  for character in source.toList do
+    match character, parameter with
+    | '{', none => parameter := some ""
+    | '{', some _ => throw "contains a malformed path-template parameter"
+    | '}', none => throw "contains an unmatched path-template brace"
+    | '}', some name =>
+        if name.isEmpty then throw "contains an empty path-template parameter"
+        let marker := markerPrefix ++ toString holes.length
+        holes := holes ++ [(marker, name)]
+        encoded := encoded ++ marker
+        parameter := none
+    | character, some name =>
+        if character == '/' || character == '?' || character == '#' then
+          throw "contains a malformed path-template parameter"
+        parameter := some (name.push character)
+    | character, none => encoded := encoded.push character
+  if parameter.isSome then throw "contains an unclosed path-template parameter"
+  let uriPath ←
+    match Std.Http.RequestTarget.parse? encoded with
+    | some (.originForm path none) => pure path
+    | some (.originForm _ (some _)) => throw "must not contain a query string"
+    | _ => throw "is not a valid HTTP origin-form path"
+  let segments ← uriPath.segments.toList.mapM fun segment => do
+    let raw := toString segment
+    match holes.find? (fun hole => hole.fst == raw) with
+    | some (_, name) => pure (.parameter name)
+    | none =>
+        if holes.any (fun hole => raw.contains hole.fst) then
+          throw "path-template parameters must occupy an entire segment"
+        if segment.decode.isNone then
+          throw "contains a literal path segment that is not valid UTF-8"
+        pure (.literal segment)
+  pure { source, segments }
+
+def parameterNames (path : PathTemplate) : List String :=
+  path.segments.filterMap fun
+    | .parameter name => some name
+    | .literal _ => none
+
+def parameterIndex? (path : PathTemplate) (name : String) : Option Nat :=
+  let rec visit (index : Nat) : List PathTemplateSegment → Option Nat
+    | [] => none
+    | .parameter candidate :: rest =>
+        if candidate == name then some index else visit (index + 1) rest
+    | .literal _ :: rest => visit (index + 1) rest
+  visit 0 path.segments
+
+end PathTemplate
+
+/- Compare decoded segments, just as the generated matcher does. A path can
+   specialize another at one or more positions. Crossing specializations
+   have no unique winner, even if their parameter names differ. -/
+private def PathTemplate.overlap (a b : PathTemplate) : Bool :=
+  a.segments.length == b.segments.length &&
+    (a.segments.zip b.segments).all fun
+      | (.literal x, .literal y) => x.decode == y.decode
+      | _ => true
+
+private def PathTemplate.specializes (a b : PathTemplate) : Bool :=
+  (a.segments.zip b.segments).any fun
+    | (.literal _, .parameter _) => true
+    | _ => false
+
+private def orderedRoutePatterns (source : String) (paths : List PathTemplate) :
+    Except String (List PathTemplate) := do
+  let mut ordered : List PathTemplate := []
+  for path in paths do
+    for other in ordered do
+      if path.overlap other && path.specializes other == other.specializes path then
+        throw s!"{source}: ambiguous HTTP paths `{other.source}` and `{path.source}`"
+    let (earlier, later) := ordered.span fun other =>
+      !(path.overlap other && path.specializes other)
+    ordered := earlier ++ path :: later
+  return ordered
+
 structure OpenApiEndpointOperation where
-  pathName : String
+  path : PathTemplate
   methodName : String
   operationId : String
-  specName : Option String
 
 structure HttpRouteRenderConfig where
   endpointIdType : String := "EndpointId"
@@ -625,6 +749,7 @@ structure OpenApiRequestBodyDerivedAssignment where
   operationId : String
   targetFieldName : String
   valueExpr : String
+  fromCredential : Bool := false
 
 structure OpenApiSecurityRenderConfig where
   /--
@@ -633,21 +758,25 @@ structure OpenApiSecurityRenderConfig where
   The expression must have the shape
   `RequestBody -> Credential.Presentation -> RequestBody`.
   -/
-  requestBodyWithPresentationExpr : String
+  requestBodyWithPresentationExpr : Option String := none
   credentialCookieName : Option String := none
   credentialCookieOptionsExpr : String := "{}"
   credentialCookieValueFromReleaseExpr : Option String := none
-  credentialCookieSetOperationIds : List String := []
-  credentialCookieClearOperationIds : List String := []
+  credentialHeaderValueFromReleaseExpr : Option String := none
 
 structure OpenApiHttpServerRenderConfig where
   imports : List String
+  /-- Domain types and codecs needed by the pure HTTP boundary. -/
+  wireImports : List String := []
+  nullaryOperations : List String := []
   namespaceName : String
   openNamespaces : List String := []
   openApiPropertiesNamespace : String
   /-- Application proof that successful runtime actions induce the binders and
   assumptions consumed by the generated OpenAPI property theorems. -/
   runtimePropertiesRefinementType : String
+  /-- Certificate expected by the HTTP handler; defaults to the configured property namespace. -/
+  propertiesHoldType : Option String := none
   httpRequestBodyType : String
   httpRequestType : String
   httpResponseType : String
@@ -657,15 +786,16 @@ structure OpenApiHttpServerRenderConfig where
   The expression must have the shape `DomainResponse -> Option Payload`. -/
   responsePayloadExpr? : Option (String → Nat → String → String) := none
   releaseType : String
-  /-- `EndpointId -> HttpRequest -> Except String ApplicationRequest`. -/
-  applicationRequestFromHttpRequestExpr : String
-  /-- `ApplicationRequest -> HttpRequestBody`. -/
+  /-- Custom projection for adapters without wire properties. -/
+  applicationRequestFromHttpRequestExpr : String :=
+    "fun _ request => match request.body with | some body => .ok body | none => .error \"routed HTTP request has no application request\""
+  /-- Custom body construction for adapters without wire properties. -/
   applicationRequestToHttpRequestBodyExpr : String := "id"
   /-- Transport body used only when no OpenAPI route matched. -/
-  unroutedHttpRequestBodyExpr : String
+  unroutedHttpRequestBodyExpr : String := "none"
   encodeResponseExpr : String
   routeNotFoundResponseExpr : String
-  headersFromReleaseExpr : String
+  headersFromReleaseExpr : String := "fun _ => pure []"
   requestBodyDerivedAssignments :
     List OpenApiRequestBodyDerivedAssignment := []
   runtimeFailureType : String
@@ -725,43 +855,18 @@ def leanEndpointConstructorName (operationId : String) : String :=
 def applicationRequestBuilderName (operationId : String) : String :=
   "mk" ++ capitalizeAscii (sanitizeOpenApiName operationId)
 
-def pathSegments (path : String) : List String :=
-  path.splitOn "/" |>.filter fun segment => !segment.isEmpty
-
-def pathTemplateParameter? (segment : String) : Option String :=
-  if segment.startsWith "{" && segment.endsWith "}" then
-    let name := String.ofList (segment.toList.drop 1).dropLast
-    if name.isEmpty then none else some name
-  else
-    none
-
-def pathTemplateParameterNames (path : String) : List String :=
-  pathSegments path |>.filterMap pathTemplateParameter?
-
-def pathTemplateParameterIndex? (path name : String) : Option Nat :=
-  let rec visit (index : Nat) : List String -> Option Nat
-    | [] => none
-    | segment :: rest =>
-        if pathTemplateParameter? segment == some name then some index
-        else visit (index + 1) rest
-  visit 0 (pathSegments path)
-
-def pathTemplateForValidation (path : String) : String :=
-  let segments := pathSegments path |>.map fun segment =>
-    if (pathTemplateParameter? segment).isSome then "pdd-path-parameter"
-    else segment
-  "/" ++ String.intercalate "/" segments
-
-def pathWords (path : String) : List String :=
-  pathSegments path |>.foldl
+def pathWords (path : PathTemplate) : List String :=
+  path.segments.foldl
     (fun words segment =>
-      match pathTemplateParameter? segment with
-      | some name => words ++ ["by", name]
-      | none =>
-          words ++ (segment.splitOn "-" |>.filter fun word => !word.isEmpty))
+      match segment with
+      | .parameter name => words ++ ["by", name]
+      | .literal encoded =>
+          let value := encoded.decode.getD (toString encoded)
+          if value.isEmpty then words ++ ["empty"]
+          else words ++ (value.splitOn "-" |>.filter fun word => !word.isEmpty))
     []
 
-def leanHttpPathConstructorName (path : String) : String :=
+def leanHttpPathConstructorName (path : PathTemplate) : String :=
   let words := pathWords path
   let raw :=
     match words with
@@ -769,10 +874,11 @@ def leanHttpPathConstructorName (path : String) : String :=
     | first :: rest => first ++ String.join (rest.map capitalizeAscii)
   sanitizeLeanIdentifier "path" raw
 
-def uniqueEndpointPaths (endpoints : List OpenApiEndpointOperation) : List String :=
+def uniqueEndpointPaths (endpoints : List OpenApiEndpointOperation) : List PathTemplate :=
   endpoints.foldl
     (fun paths endpoint =>
-      if paths.contains endpoint.pathName then paths else paths ++ [endpoint.pathName])
+      if paths.any (fun path => path.source == endpoint.path.source) then paths
+      else paths ++ [endpoint.path])
     []
 
 def openApiMethodConstructorName (methodName : String) : String :=
@@ -786,37 +892,38 @@ def openApiMethodConstructorName (methodName : String) : String :=
   | "head" => ".head"
   | other => "." ++ other
 
-def openApiPathPatternLean (path : String) : String :=
+def openApiPathPatternLean (path : PathTemplate) : String :=
   "[" ++ String.intercalate ", "
-    (pathSegments path |>.map fun segment =>
-      match pathTemplateParameter? segment with
-      | some name => sanitizeLeanIdentifier "pathParam" name
-      | none => leanStringLiteral segment) ++ "]"
+    (path.segments.map fun segment =>
+      match segment with
+      | .parameter name => sanitizeLeanIdentifier "pathParam" name
+      | .literal encoded => leanStringLiteral (encoded.decode.getD (toString encoded))) ++ "]"
 
-def openApiHttpPathConstructorDefinition (path : String) : String :=
-  let parameters := pathTemplateParameterNames path
+def openApiHttpPathConstructorDefinition (path : PathTemplate) : String :=
+  let parameters := path.parameterNames
   let arguments := String.join <| parameters.map fun name =>
     " (" ++ sanitizeLeanIdentifier "pathParam" name ++ " : String)"
   "  | " ++ leanHttpPathConstructorName path ++ arguments ++ "\n"
 
-def openApiHttpPathConstructorPattern (path : String) : String :=
-  let wildcards := String.join <| pathTemplateParameterNames path |>.map fun _ => " _"
+def openApiHttpPathConstructorPattern (path : PathTemplate) : String :=
+  let wildcards := String.join <| path.parameterNames.map fun _ => " _"
   "." ++ leanHttpPathConstructorName path ++ wildcards
 
-def openApiHttpPathConstructorValue (path : String) : String :=
-  let arguments := String.join <| pathTemplateParameterNames path |>.map fun name =>
+def openApiHttpPathConstructorValue (path : PathTemplate) : String :=
+  let arguments := String.join <| path.parameterNames.map fun name =>
     " " ++ sanitizeLeanIdentifier "pathParam" name
   "." ++ leanHttpPathConstructorName path ++ arguments
 
-def openApiHttpPathEncodeExpr (path : String) : String :=
+def openApiHttpPathEncodeExpr (path : PathTemplate) : String :=
   let base := "Std.Http.URI.Path.parseOrRoot \"/\""
-  let encodedPath := pathSegments path |>.foldl
+  let encodedPath := path.segments.foldl
     (fun expression segment =>
-      let value :=
-        match pathTemplateParameter? segment with
-        | some name => sanitizeLeanIdentifier "pathParam" name
-        | none => leanStringLiteral segment
-      "(" ++ expression ++ ").append " ++ value)
+      match segment with
+      | .parameter name =>
+          "(" ++ expression ++ ").append " ++ sanitizeLeanIdentifier "pathParam" name
+      | .literal encoded =>
+          "(" ++ expression ++ ").appendEncoded (Std.Http.URI.EncodedString.ofString! " ++
+            leanStringLiteral (toString encoded) ++ ")")
     base
   "Std.Http.RequestTarget.originForm (" ++ encodedPath ++ ") none"
 
@@ -838,9 +945,10 @@ def openApiHttpPathDefinitionsLeanFromEndpoints
   | [], duplicate :: _ =>
       .error
         s!"policy violation: {sourceName} generates duplicate HttpPath constructor `{duplicate}`"
-  | [], [] =>
+  | [], [] => do
       let paths := uniqueEndpointPaths endpoints
-      .ok <|
+      let patterns ← orderedRoutePatterns sourceName paths
+      pure <|
         "inductive HttpPath where
 " ++ String.join (paths.map fun path =>
   openApiHttpPathConstructorDefinition path) ++
@@ -849,13 +957,13 @@ def openApiHttpPathDefinitionsLeanFromEndpoints
 def route : Std.Http.Method -> HttpPath -> Option " ++ config.endpointIdType ++ "
 " ++ String.join (endpoints.map fun endpoint =>
   "  | " ++ openApiMethodConstructorName endpoint.methodName ++
-    ", " ++ openApiHttpPathConstructorPattern endpoint.pathName ++
+    ", " ++ openApiHttpPathConstructorPattern endpoint.path ++
     " => some ." ++ leanEndpointConstructorName endpoint.operationId ++ "\n") ++
 "  | _, _ => none
 
 def decodeHttpPath (target : Std.Http.RequestTarget) : Option HttpPath :=
   match target.path.toDecodedSegments.toList with
-" ++ String.join (paths.map fun path =>
+" ++ String.join (patterns.map fun path =>
   "  | " ++ openApiPathPatternLean path ++
     " => some (" ++ openApiHttpPathConstructorValue path ++ ")\n") ++
 "  | _ => none
@@ -878,6 +986,7 @@ def schemaPath (path : String) (part : String) : String :=
 def renderOpenApiPropertyTheoremStructure
     (structureName holdName : String)
     (properties : List OpenApiProperty)
+    (boundaryFields : String := "")
     : String :=
   let operationIds := List.eraseDups (properties.map (·.operationId))
   let operationStructures := String.join <| operationIds.map fun operationId =>
@@ -893,7 +1002,7 @@ def renderOpenApiPropertyTheoremStructure
           openApiOperationPropertyTheoremStructureName operationId ++ "\n"
   operationStructures ++
   "structure " ++ structureName ++ " where\n" ++
-  rootFields ++
+  boundaryFields ++ rootFields ++
   "\n" ++
   "def " ++ holdName ++ " : Prop :=\n" ++
   "  Nonempty " ++ structureName ++ "\n"
@@ -907,46 +1016,14 @@ def openApiServerBodyType
     : String :=
   qualifyOpenApiName config.openApiPropertiesNamespace typeName
 
-def openApiHttpServerRequestBodyApplyName (operationId : String) : String :=
-  sanitizeOpenApiName operationId ++ "ApplyRequestBody"
-
 def openApiHttpServerRequestBodyDecodeName (operationId : String) : String :=
   sanitizeOpenApiName operationId ++ "DecodeRequestBody"
 
 def openApiHttpServerRequestParamsParseName (operationId : String) : String :=
   sanitizeOpenApiName operationId ++ "ParseRequestParams"
 
-def openApiHttpServerRequestParamsApplyName (operationId : String) : String :=
-  sanitizeOpenApiName operationId ++ "ApplyRequestParams"
-
 def openApiHttpServerResponseJsonName (operationId statusCode : String) : String :=
   sanitizeOpenApiName operationId ++ "Response" ++ statusCode ++ "Json"
-
-def renderRecordUpdate (recordExpr : String) (assignments : List String) : String :=
-  if assignments.isEmpty then
-    recordExpr
-  else
-    "{ " ++ recordExpr ++ " with " ++
-      String.intercalate ", " assignments ++ " }"
-
-def openApiRequestBodyAssignments
-    (config : OpenApiHttpServerRenderConfig)
-    (operationId : String)
-    (fields : List OpenApiGeneratedField)
-    : List String :=
-  fields.map (fun field =>
-      field.leanName ++ " := requestBody." ++ field.leanName) ++
-    (config.requestBodyDerivedAssignments.filterMap fun assignment =>
-      if assignment.operationId == operationId then
-        some (assignment.targetFieldName ++ " := " ++ assignment.valueExpr)
-      else
-        none)
-
-def openApiRequestParamsAssignments
-    (fields : List OpenApiGeneratedField)
-    : List String :=
-  fields.map fun field =>
-    field.leanName ++ " := requestParams." ++ field.leanName
 
 def openApiQueryParserLine (field : OpenApiGeneratedField) : String :=
   let stringEncoded :=
@@ -955,13 +1032,17 @@ def openApiQueryParserLine (field : OpenApiGeneratedField) : String :=
     else
       "false"
   let decoder :=
-    if "Option ".isPrefixOf field.typeExpr then
-      "PddHttpProfile.Json.optionalQueryAs"
-    else
-      "PddHttpProfile.Json.requiredQueryAs"
+    match field.presence with
+    | .required => "PddHttpProfile.Json.requiredQueryAs"
+    | .optional => "PddHttpProfile.Json.optionalQueryAs"
+    | .defaulted _ => "PddHttpProfile.Json.defaultedQueryAs"
+  let defaultArgument :=
+    match field.presence with
+    | .defaulted expression => " (" ++ expression ++ ")"
+    | _ => ""
   "  let " ++ field.leanName ++ " : " ++ field.typeExpr ++ " ←\n" ++
     "    " ++ decoder ++ " query " ++ leanStringLiteral field.sourceName ++
-      " " ++ stringEncoded ++ "\n"
+      " " ++ stringEncoded ++ defaultArgument ++ "\n"
 
 def openApiPathParserLine
     (field : OpenApiGeneratedField)
@@ -976,33 +1057,6 @@ def openApiPathParserLine
     "  let " ++ field.leanName ++ " : " ++ field.typeExpr ++ " ←\n" ++
     "    PddHttpProfile.Json.requiredPathAs " ++ field.leanName ++
       "Source " ++ leanStringLiteral field.sourceName ++ " " ++ stringEncoded ++ "\n"
-
-def openApiHttpServerOperationRequestCaseLean
-    (operation : OpenApiOperationSchemas)
-    : String :=
-  let opPattern := openApiServerOperationPattern operation.operationId
-  let bodyStep :=
-    match operation.requestSchema with
-    | none => ""
-    | some _ =>
-        "      PddHttpProfile.Json.requireJsonRequestBody request.line.headers bodyText\n" ++
-        "      let requestBody : " ++ operationRequestBodyTypeName operation.operationId ++
-          " ← " ++ openApiHttpServerRequestBodyDecodeName operation.operationId ++
-          " bodyText\n" ++
-        "      let body := " ++ openApiHttpServerRequestBodyApplyName operation.operationId ++
-          " body requestBody\n"
-  let paramsStep :=
-    if operation.parameterRefs.isEmpty then
-      ""
-    else
-      "      let requestParams ← " ++ openApiHttpServerRequestParamsParseName operation.operationId ++
-        " request.line.uri\n" ++
-      "      let body := " ++ openApiHttpServerRequestParamsApplyName operation.operationId ++
-        " body requestParams\n"
-  "  | " ++ opPattern ++ " =>\n" ++
-    bodyStep ++
-    paramsStep ++
-    "      pure (operation, { line := request.line, body := body })\n"
 
 def openApiHttpServerResponseJsonCaseLean
     (operation : OpenApiOperationSchemas)
@@ -1020,13 +1074,6 @@ def openApiHttpServerResponseJsonCaseLean
       String.join clauses ++ "pure none\n"
   "  | " ++ openApiServerOperationPattern operation.operationId ++ " =>\n" ++
     body
-
-def openApiHttpServerCookieOperationCases
-    (operationIds : List String)
-    (body : String)
-    : String :=
-  String.join (operationIds.map fun operationId =>
-    "  | " ++ openApiServerOperationPattern operationId ++ " =>\n" ++ body)
 
 end OpenApi
 

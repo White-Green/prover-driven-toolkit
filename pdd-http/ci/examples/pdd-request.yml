@@ -1,0 +1,30 @@
+name: Request PDD implementation
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: pdd-request
+  cancel-in-progress: false
+
+jobs:
+  request:
+    if: github.ref == 'refs/heads/main'
+    environment: pdd-request
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # Only metadata. Never check out or run application code in this job.
+      - name: Bind the current release base to the approved main commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.PDD_REQUEST_TOKEN }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          base=$(gh api "$repo/git/ref/heads/release" --jq '.object.sha')
+          main=$(gh api "$repo/git/ref/heads/main" --jq '.object.sha')
+          [[ "$base" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$main" == "$GITHUB_SHA" ]] || { echo "::error::main moved. Request the new tip."; exit 1; }
+          ref="refs/tags/pdd/request/$base"
+          gh api --method POST "$repo/git/refs" -f ref="$ref" -f sha="$GITHUB_SHA" --silent
+          printf 'Release base: %s\n\nApproved specification: %s\n' "$base" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

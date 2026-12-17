@@ -20,23 +20,8 @@ def FormatMigration.physicalMigration
     program := Service.transaction .exclusive migration.program
     logicalRelation := migration.logicalRelation }
 
-structure FormatMigrationCertificate
-    (migration : FormatMigration sourceSpec targetSpec) : Prop where
-  physical :
-    PddPersist.PhysicalMigrationCertificate migration.physicalMigration
-
-structure FormatMigrationSafetyCertificate
-    (migration : FormatMigration sourceSpec targetSpec) : Prop where
-  physical :
-    PddPersist.PhysicalMigrationSafetyCertificate migration.physicalMigration
-
-structure SharedUpgradeCertificate
-    (migration : FormatMigration sourceSpec targetSpec)
-    (supports : PddPersist.ReleaseSupportsFormat)
-    (plan : PddPersist.SharedStoreUpgradePlan) : Prop where
-  physical : FormatMigrationCertificate migration
-  rollout :
-    PddPersist.SharedStoreUpgradeCertificate
-      migration.physicalMigration supports plan
+abbrev FormatMigrationSafetyCertificate
+    (migration : FormatMigration sourceSpec targetSpec) : Prop :=
+  PddPersist.PhysicalMigrationSafetyCertificate migration.physicalMigration
 
 end PddPersistSQLite

@@ -1,43 +1,18 @@
 import PddPersist.Failure
 import PddPersistSQLite.AST
+import SQLiteFormal.Transaction
 
 namespace PddPersistSQLite.Service
 
-/--
-A reified, result-dependent SQLite transaction. `abort` is interpreted while
-the native transaction is active, so no continuation can commit after a
-classified statement or codec failure.
--/
-inductive TransactionProgram (result : Type) : Type where
-  | pure (value : result)
-  | abort (failure : PddPersist.Failure)
-  | step
-      (statement : BoundStatement)
-      (next : StatementResult -> TransactionProgram result)
+/-- The SQLite program specialized to PDD's classified failure channel. -/
+abbrev TransactionProgram := SQLiteFormal.Transactions.Program PddPersist.Failure
 
 namespace TransactionProgram
 
-def bind
-    (program : TransactionProgram alpha)
-    (next : alpha -> TransactionProgram beta)
-    : TransactionProgram beta :=
-  match program with
-  | .pure value => next value
-  | .abort failure => .abort failure
-  | .step statement continueWith =>
-      .step statement fun observed =>
-        bind (continueWith observed) next
-
-instance : Monad TransactionProgram where
-  pure := .pure
-  bind := bind
+export SQLiteFormal.Transactions.Program (pure abort step bind executeRaw)
 
 def throw (failure : PddPersist.Failure) : TransactionProgram alpha :=
   .abort failure
-
-def executeRaw
-    (statement : BoundStatement) : TransactionProgram StatementResult :=
-  .step statement .pure
 
 def failureKind : SQLiteFormal.Error -> PddPersist.FailureKind
   | .busy => .busy

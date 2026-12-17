@@ -21,8 +21,15 @@ def transaction
     (program : TransactionProgram result) : M result :=
   PddCore.EffectProgram.perform (.transaction mode program)
 
+abbrev SchemaPolicy := SQLiteFormal.Runtime.SchemaPolicy
+abbrev ManagedFormat := SQLiteFormal.Runtime.ManagedFormat
+abbrev SecondaryIndex := SQLiteFormal.Runtime.SecondaryIndex
+
 structure Config where
   sqlite : Runtime.Config := {}
+  /-- Existing databases are inspected before journal changes and again
+      inside each submitted transaction, including migration and repair. -/
+  schemaPolicy : Option SchemaPolicy := none
 
 structure Interpreter where
   private mk ::
@@ -55,7 +62,7 @@ def Interpreter.openResult
     (config : Config := {}) :
     IO (Except PddPersist.Failure Interpreter) := do
   try
-    let database <- Runtime.Database.open filename config.sqlite
+    let database <- Runtime.Database.open filename config.sqlite config.schemaPolicy
     pure (.ok ⟨database⟩)
   catch error =>
     pure (.error (classifyNativeFailure .connect error))

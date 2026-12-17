@@ -9,6 +9,7 @@ structure OpenApiDomainGenerationConfig where
   operationContracts : OpenApi.Model.OperationContractRenderConfig
   applicationRequestPath : System.FilePath
   applicationRequest : OpenApi.Model.ApplicationRequestRenderConfig
+  applicationProjection : Option OpenApi.Model.ApplicationRequestProjection := none
   endpointIdPath : System.FilePath
   endpointSpecPath : System.FilePath
   generatedNamespace : String
@@ -16,9 +17,7 @@ structure OpenApiDomainGenerationConfig where
   operationContractsModule : String
   endpointIdTypeName : String := "EndpointId"
   endpointSpecName : String := "EndpointSpec"
-  domainRequestType : String
-  /-- `DomainRequest -> EndpointId` projection for an operation-tagged request. -/
-  requestEndpointExpr : String
+  domainRequest : OpenApi.Model.ApplicationRequestRenderConfig
   stateType : String
   domainOutputType : String
   /-- Optional `DomainOutput -> EndpointId` projection enforced by every branch. -/
@@ -42,7 +41,8 @@ def OpenApiDomainGenerationConfig.endpointIdLean
 
 def OpenApiDomainGenerationConfig.endpointSpecLean
     (config : OpenApiDomainGenerationConfig)
-    (document : OpenApi.Model.Document) : String :=
+    (document : OpenApi.Model.Document)
+    (nullary : List String) : String :=
   "import " ++ config.endpointIdModule ++ "\nimport " ++
     config.operationContractsModule ++ "\n\nnamespace " ++
     config.generatedNamespace ++ "\n\n" ++
@@ -50,22 +50,22 @@ def OpenApiDomainGenerationConfig.endpointSpecLean
       "open " ++ namespaceName ++ "\n") ++
     (if config.openNamespaces.isEmpty then "" else "\n") ++
     "def " ++ config.endpointSpecName ++ "\n  : " ++
-    config.domainRequestType ++ " ->\n    " ++ config.stateType ++
+    config.domainRequest.namespaceName ++ "." ++ config.domainRequest.requestTypeName ++
+    " ->\n    " ++ config.stateType ++
     " ->\n    " ++ config.domainOutputType ++ " ->\n    Prop\n" ++
-    "  | req, before, out =>\n      match " ++
-      config.requestEndpointExpr ++ " req with\n" ++
     String.join (document.operations.map fun operation =>
       let constructor :=
         OpenApi.leanEndpointConstructorName operation.operationId
+      let payload := if nullary.contains operation.operationId then "" else " payload"
       let operationSpec :=
-        config.endpointSpecFor operation ++ " req before out"
+        config.endpointSpecFor operation ++ payload ++ " before out"
       let branchSpec :=
         match config.outputEndpointExpr with
         | none => operationSpec
         | some projection =>
             "(" ++ projection ++ ") out = ." ++ constructor ++
               " ∧\n      " ++ operationSpec
-      "      | ." ++ constructor ++ " => " ++ branchSpec ++ "\n") ++
+      "  | ." ++ constructor ++ payload ++ ", before, out => " ++ branchSpec ++ "\n") ++
     "\nend " ++ config.generatedNamespace ++ "\n"
 
 def OpenApiDomainGenerationConfig.generatedFiles
@@ -73,14 +73,15 @@ def OpenApiDomainGenerationConfig.generatedFiles
     (sourceName : String)
     (document : OpenApi.Model.Document) : Except String (List PddCore.GeneratedFile) := do
   let contracts ← OpenApi.Model.operationContractsLean
-    sourceName config.operationContracts document
+    sourceName config.operationContracts config.domainRequest document
   let request ← OpenApi.Model.applicationRequestLean
-    sourceName config.applicationRequest document
+    sourceName config.applicationRequest document config.applicationProjection
+  let nullary ← config.domainRequest.nullaryOperations sourceName document
   pure [
     (config.endpointIdPath, config.endpointIdLean document),
     (config.operationContractsPath, contracts),
     (config.applicationRequestPath, request),
-    (config.endpointSpecPath, config.endpointSpecLean document)
+    (config.endpointSpecPath, config.endpointSpecLean document nullary)
   ]
 
 structure OpenApiAdapterConfig where
@@ -89,6 +90,7 @@ structure OpenApiAdapterConfig where
   sourcePath : System.FilePath
   fallbackSource : String := ""
   generatedDirectory : System.FilePath
+  wireOutput? : Option (System.FilePath × String) := none
   propertyObligationsPath : System.FilePath
   serverPath : System.FilePath
   propertyObligations : OpenApi.OpenApiPropertyObligationsRenderConfig
@@ -125,17 +127,39 @@ def OpenApiAdapterConfig.generatedFiles
     : IO (List PddCore.GeneratedFile) := do
   let doc ← config.readDocument
   match (do
-      let properties ←
-        OpenApi.Model.openApiPropertyObligationsLean
-          config.sourceName config.propertyObligations doc
-      let server ←
-        OpenApi.Model.openApiHttpServerLean config.sourceName config.server doc
+      let derived := match config.domainGeneration? with
+        | some domain => domain.applicationRequest.bodyAssignments doc
+        | none => []
+      let nullary ← match config.domainGeneration? with
+        | some domain => domain.applicationRequest.nullaryOperations config.sourceName doc
+        | none => pure config.server.nullaryOperations
+      let serverConfig :=
+        { config.server with nullaryOperations := nullary, requestBodyDerivedAssignments :=
+            config.server.requestBodyDerivedAssignments ++ derived }
+      let (wireFiles, wireModule, server) ←
+        match config.propertyObligations.wire? with
+        | none => do
+          let server ← OpenApi.Model.openApiHttpServerLean config.sourceName serverConfig doc
+          pure ([], none, server)
+        | some _ => do
+          let some (path, moduleName) := config.wireOutput?
+            | throw "wire-level HTTP properties require a generated codec path and module name"
+          let wire ← OpenApi.Model.openApiHttpServerLean config.sourceName serverConfig doc .wire
+            config.propertyObligations.openNamespaces
+          let server ← OpenApi.Model.openApiHttpServerLean config.sourceName
+            { serverConfig with imports := moduleName :: serverConfig.imports } doc .runtime
+          pure ([(path, wire)], some moduleName, server)
+      let propertyConfig := { config.propertyObligations with
+        wire? := config.propertyObligations.wire?.map fun (wire : OpenApi.WirePropertyConfig) =>
+          { wire with nullaryOperations := nullary } }
+      let properties ← OpenApi.Model.openApiPropertyObligationsLean
+        config.sourceName propertyConfig doc wireModule
       let domain ←
         match config.domainGeneration? with
         | none => pure []
         | some domain => domain.generatedFiles config.sourceName doc
       let extra ← config.extraGeneratedFiles doc
-      pure ([
+      pure (wireFiles ++ [
         (config.propertyObligationsPath, properties),
         (config.serverPath, server)
       ] ++ domain ++ extra)) with
@@ -192,6 +216,7 @@ structure OpenApiApplicationConfig where
   server : OpenApi.OpenApiHttpServerRenderConfig
   domainGeneration? : Option OpenApiDomainGenerationConfig := none
   propertyObligationsModuleName : String := "OpenApiPropertyObligations"
+  wireModuleName : String := "HttpWire"
   serverModuleName : String := "HttpServer"
   generatedImportRoots : List PddCore.GeneratedImportRootConfig := []
   certificateBindings : List PddCore.CertificateBindingRenderConfig := []
@@ -222,6 +247,8 @@ def OpenApiApplicationConfig.adapterConfig
     sourcePath := config.sourcePath
     fallbackSource := config.fallbackSource
     generatedDirectory := config.layout.generatedDirectory
+    wireOutput? := config.propertyObligations.wire?.map fun _ =>
+      (config.layout.filePath config.wireModuleName, config.layout.moduleName config.wireModuleName)
     propertyObligationsPath :=
       config.layout.filePath config.propertyObligationsModuleName
     serverPath := config.layout.filePath config.serverModuleName

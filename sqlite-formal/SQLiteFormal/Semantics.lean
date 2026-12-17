@@ -2,10 +2,6 @@ import SQLiteFormal.AST
 
 namespace SQLiteFormal
 
-structure Row where
-  cells : List (ColumnName × Value)
-deriving Repr
-
 structure TableState where
   schema : TableSchema
   rows : List Row
@@ -39,9 +35,6 @@ def DatabaseState.table? (state : DatabaseState) (name : TableName) : Option Tab
 
 def DatabaseState.hasTable (state : DatabaseState) (name : TableName) : Bool :=
   (state.table? name).isSome
-
-def Row.cell? (row : Row) (name : ColumnName) : Option Value :=
-  (row.cells.find? fun cell => cell.fst == name).map Prod.snd
 
 def lookupParameter
     (parameters : List ParameterBinding)
@@ -156,7 +149,7 @@ def asciiFold (character : Char) : Char :=
   else
     character
 
-partial def likeMatches : List Char -> List Char -> Bool
+def likeMatches : List Char -> List Char -> Bool
   | [], [] => true
   | value, '%' :: pattern =>
       likeMatches value pattern ||
@@ -168,6 +161,8 @@ partial def likeMatches : List Char -> List Char -> Bool
       asciiFold valueChar == asciiFold patternChar &&
         likeMatches value pattern
   | _, _ => false
+termination_by value pattern => value.length + pattern.length
+decreasing_by all_goals simp_wf <;> omega
 
 def sqlLike : Value -> Value -> Except Error Value
   | .null, _ => pure .null
@@ -286,6 +281,32 @@ def projectRow (columns : List ColumnName) (row : Row) : Except Error Row := do
     | none => throw (.unknownColumn "" column)
   pure { cells := cells }
 
+/-- Only single-key ordering is supported. The formal and native interpreters
+    use this same syntax check, including qualification of the column. -/
+def SelectStmt.keyOrder (stmt : SelectStmt) : Except Error (Option (ColumnName × Bool)) :=
+  match stmt.orderBy with
+  | [] => .ok none
+  | [⟨.column column, ascending⟩] =>
+    if column.table.isNone || column.table == some stmt.table then
+      .ok (some (column.column, ascending))
+    else .error (.unknownColumn (column.table.getD "") column.column)
+  | _ => .error (.unsupported "ORDER BY requires one integer primary key")
+
+private def orderRows (schema : TableSchema) (rows : List Row)
+    (column : ColumnName) (ascending : Bool) : Except Error (List Row) := do
+  match schema.columns.filter (·.primaryKey) with
+  | [key] =>
+    unless key.name == column && key.affinity == .integer do
+      throw (.unsupported "ORDER BY requires one integer primary key")
+  | _ => throw (.unsupported "ORDER BY requires one integer primary key")
+  let keyed : List (Int × Row) ← rows.mapM fun row => do
+    match row.cell? column with
+    | some (.integer n) => pure (n, row)
+    | _ => throw (.typeMismatch "integer primary key expected")
+  let sorted := keyed.mergeSort fun a b =>
+    if ascending then decide (a.1 ≤ b.1) else decide (b.1 ≤ a.1)
+  pure (sorted.map Prod.snd)
+
 def selectRows
     (table : TableState)
     (parameters : List ParameterBinding)
@@ -293,10 +314,12 @@ def selectRows
     : Except Error (List Row) := do
   if stmt.projection.isEmpty then
     throw (.unsupported "select projection must be explicit")
-  if !stmt.orderBy.isEmpty then
-    throw (.unsupported "ORDER BY semantics are not yet formalized")
+  let order ← stmt.keyOrder
   let matching ← table.rows.filterM (rowMatches parameters stmt.whereExpr)
-  let projected ← matching.mapM (projectRow stmt.projection)
+  let ordered ← match order with
+    | none => pure matching
+    | some (column, ascending) => orderRows table.schema matching column ascending
+  let projected ← ordered.mapM (projectRow stmt.projection)
   pure <|
     match stmt.limit with
     | none => projected
@@ -596,6 +619,10 @@ def RenameTableEffect
 
 inductive SuccessfulStatementStep :
     DatabaseState -> BoundStatement -> StatementResult -> DatabaseState -> Prop where
+  | schemaIsEmpty (state : DatabaseState) (parameters : List ParameterBinding) :
+      SuccessfulStatementStep state { statement := .schemaIsEmpty, parameters }
+        (.selected ["empty"] [{ cells := [("empty", boolValue
+          (state.schema.tables.isEmpty && state.tables.isEmpty))] }]) state
   | selectOk
       (before : DatabaseState)
       (stmt : SelectStmt)

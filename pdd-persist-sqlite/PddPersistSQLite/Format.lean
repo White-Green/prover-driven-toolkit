@@ -6,6 +6,16 @@ namespace PddPersistSQLite
 open SQLiteFormal
 
 def metadataTableName : TableName := "pdd_metadata"
+def jobLedgerTableName : TableName := "pdd_applied_jobs"
+
+def snapshotTablePrefix : String := "pdd_snapshot_"
+def restoreTableName : TableName := "pdd_restore_receipts"
+
+def reservedApplicationTable (name : TableName) : Bool :=
+  let folded := name.toLower
+  folded == metadataTableName || folded == jobLedgerTableName ||
+    folded == restoreTableName || folded.startsWith snapshotTablePrefix
+
 def metadataSingletonId : Int := 1
 
 def metadataTable : TableSchema :=
@@ -18,6 +28,17 @@ def metadataTable : TableSchema :=
 
 def managedSchema (applicationTables : List TableSchema) : Schema :=
   { tables := metadataTable :: applicationTables }
+
+/-- Register the formats understood by this deployment. Changes to managed
+    DDL require an explicit layout. Independently owned tables may coexist. -/
+def schemaPolicy (formats : List Service.ManagedFormat) (allowEmpty := true) :
+    Service.SchemaPolicy where
+  marker := metadataTable
+  key := "singleton_id"
+  id := metadataSingletonId
+  version := "format_version"
+  formats := formats
+  allowEmpty := allowEmpty
 
 def databaseTableSchemaAt?
     (state : DatabaseState)
@@ -41,7 +62,7 @@ def metadataFormatVersion? (state : DatabaseState) : Option PddPersist.FormatVer
 structure FormatProfile (spec : PddCore.ActionSpec) where
   version : PddPersist.FormatVersion
   applicationSchema : Schema
-  representation : DatabaseState -> spec.State -> Prop
+  representation : PddPersist.Representation spec.State DatabaseState
   invariant : DatabaseState -> Prop := DatabaseStateWellFormed
 
 def FormatProfile.schema (profile : FormatProfile spec) : Schema :=
@@ -58,16 +79,18 @@ def FormatProfile.physicalFormat
     PddPersist.PhysicalFormat Service.Effect spec Service.Backend :=
   { version := profile.version
     accepts := profile.accepts
-    representation := { relates := profile.representation }
+    representation := profile.representation
     invariant := profile.invariant }
 
+def metadataQuery : SelectStmt :=
+  { table := metadataTableName
+    projection := ["singleton_id", "format_version"]
+    whereExpr := some (.binary .eq
+      (.column { column := "singleton_id" })
+      (.value (.integer metadataSingletonId))) }
+
 def metadataSelect : BoundStatement :=
-  { statement := .select
-      { table := metadataTableName
-        projection := ["singleton_id", "format_version"]
-        whereExpr := some (.binary .eq
-          (.column { column := "singleton_id" })
-          (.value (.integer metadataSingletonId))) } }
+  { statement := .select metadataQuery }
 
 def metadataInsert (version : PddPersist.FormatVersion) : BoundStatement :=
   { statement := .insert
@@ -128,10 +151,9 @@ def decodeMetadataVersion
       .error <| Service.TransactionProgram.incompatibleFormat .initialize
         "SQLite metadata query returned a non-row result"
 
-def requireFormatProgram
-    (supported : List PddPersist.FormatVersion) :
-    Service.TransactionProgram PddPersist.FormatVersion := do
-  let result <- Service.TransactionProgram.executeRaw metadataSelect
+def checkFormatResult
+    (supported : List PddPersist.FormatVersion) (result : StatementResult) :
+    Service.TransactionProgram PddPersist.FormatVersion :=
   match decodeMetadataVersion result with
   | .error failure => Service.TransactionProgram.throw failure
   | .ok version =>
@@ -142,6 +164,12 @@ def requireFormatProgram
           Service.TransactionProgram.incompatibleFormat .initialize
             s!"unsupported SQLite persistence format {version}"
 
+def requireFormatProgram
+    (supported : List PddPersist.FormatVersion) :
+    Service.TransactionProgram PddPersist.FormatVersion := do
+  let result <- Service.TransactionProgram.executeRaw metadataSelect
+  checkFormatResult supported result
+
 structure Bootstrap
     (spec : PddCore.ActionSpec)
     (profile : FormatProfile spec) where
@@ -150,10 +178,9 @@ structure Bootstrap
   contract : Service.TransactionContract Unit :=
     { pre := fun state => state.schema.tables = [] ∧ state.tables = []
       post := fun _ _ after _ =>
-        profile.accepts after ∧ profile.representation after logical }
+        profile.accepts after ∧ profile.representation logical after }
 
-structure BootstrapCertificate
-    (bootstrap : Bootstrap spec profile) : Prop where
-  transaction : Service.TransactionCertificate bootstrap.program bootstrap.contract
+abbrev BootstrapCertificate (bootstrap : Bootstrap spec profile) : Prop :=
+  Service.TransactionSatisfies bootstrap.program bootstrap.contract
 
 end PddPersistSQLite

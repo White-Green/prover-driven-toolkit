@@ -9,7 +9,7 @@ namespace PddCore
 inductive VerificationScope where
   | nonLlm
   | full
-deriving DecidableEq, BEq, Repr
+deriving DecidableEq, BEq
 
 structure NamedCheck where
   name : String
@@ -89,6 +89,23 @@ structure Contribution where
   contractImports : List String := []
   verifiedImports : List String := []
   verifiedBindings : List CertificateBindingRenderConfig := []
+  /-- Declarations in contributed modules that are part of the shipped proof or runner. -/
+  auditedDeclarations : List Lean.Name := []
+
+/-- Pin the checked source of an earlier edition imported by this project. -/
+structure ReleaseArchive where
+  revision : String
+  path : System.FilePath
+  sha256 : String
+
+def runReleaseArchive (args : List String) : IO UInt32 := do
+  let lake ← lakeExecutable
+  let child ← IO.Process.spawn {
+    cmd := lake
+    args := #["run", "pdd_core/releaseArchive"] ++ args.toArray
+    env := lakeChildEnv
+  }
+  child.wait
 
 /-- Core owns composition; concrete adapter packages only construct contributions. -/
 structure Project where
@@ -99,6 +116,8 @@ structure Project where
   applicationRoots? : Option ApplicationRootRenderConfig := none
   applicationCertificate? : Option ApplicationCertificateRenderConfig := none
   sourcePolicy? : Option ProjectSourcePolicy := none
+  releaseArchives : List ReleaseArchive := []
+  surfaceHistory : Bool := false
 
 def Project.contributions (project : Project) : List Contribution :=
   project.core :: project.adapters
@@ -122,7 +141,8 @@ def Project.verifiedDeclarations (project : Project) : List Lean.Name :=
   let certificateDeclarations := project.applicationCertificate?.map
     ApplicationCertificateRenderConfig.verifiedDeclarations |>.getD []
   certificateDeclarations ++ project.contributions.flatMap fun contribution =>
-    contribution.verifiedBindings.map CertificateBindingRenderConfig.verifiedDeclaration
+    contribution.auditedDeclarations ++
+      contribution.verifiedBindings.map CertificateBindingRenderConfig.verifiedDeclaration
 
 def Project.materializeAssumptionCheck
     (project : Project) (check : AssumptionCheck) : AssumptionCheck :=
@@ -188,6 +208,10 @@ def normalizedGeneratedPaths (files : List GeneratedFile) : List String :=
   files.map fun file => normalizePath file.fst
 
 def VerificationTarget.validateAssumptionCheck (target : VerificationTarget) : IO Bool := do
+  if target.artifact.buildTarget.isEmpty || target.artifact.rootModule.isEmpty ||
+      leanModuleNameForPath target.artifact.trustZeroFile != target.artifact.rootModule then
+    IO.println s!"pdd configuration violation: verification target `{target.id}` must name its actual source root and a build target"
+    return false
   match target.assumptionCheck? with
   | none =>
       if target.scope == .full then
@@ -201,10 +225,10 @@ def VerificationTarget.validateAssumptionCheck (target : VerificationTarget) : I
       if generatedPath.isEmpty then
         IO.println s!"pdd configuration violation: verification target `{target.id}` has an empty assumption-check path"
         ok := false
-      if check.generatedFile.extension != some "lean" then
+      if !isLeanSourcePath check.generatedFile then
         IO.println s!"pdd configuration violation: verification target `{target.id}` assumption check must be a .lean file"
         ok := false
-      if generatedPath == normalizePath (System.FilePath.mk target.artifact.trustZeroFile) then
+      if pathIdentity generatedPath == pathIdentity target.artifact.trustZeroFile then
         IO.println s!"pdd configuration violation: verification target `{target.id}` assumption check would overwrite its trust-zero root"
         ok := false
       if check.importModule == .anonymous then
@@ -238,6 +262,9 @@ def VerificationTarget.validateAssumptionCheck (target : VerificationTarget) : I
             allowedNames true
         ok := allowedUnique && ok
         for dependency in rule.allowedAxioms do
+          unless leanFoundationalAxioms.any (·.name == dependency.name) do
+            IO.println s!"pdd configuration violation: `{dependency.name}` requires a model and local laws"
+            ok := false
           if dependency.name == .anonymous then
             IO.println s!"pdd configuration violation: assumption rule {ruleIndex} for verification target `{target.id}` contains an anonymous allowed axiom"
             ok := false
@@ -303,7 +330,8 @@ def Project.validateStaticConfiguration (project : Project) : IO Bool := do
   let rootPresenceOk :=
     if project.applicationRoots?.isNone &&
         (!specificationImports.isEmpty || !contractImports.isEmpty ||
-          !verifiedImports.isEmpty || !verifiedBindingModules.isEmpty) then
+          !verifiedImports.isEmpty || !verifiedBindingModules.isEmpty ||
+          project.applicationCertificate?.isSome) then
       false
     else
       true
@@ -326,10 +354,10 @@ def Project.validateStaticConfiguration (project : Project) : IO Bool := do
     match target.generatedEntrypoint? with
     | none => pure ()
     | some entrypoint =>
-        if normalizePath entrypoint.path != normalizePath (System.FilePath.mk target.mainFile) then
+        if pathIdentity entrypoint.path.toString != pathIdentity target.mainFile then
           IO.println s!"pdd configuration violation: runtime target `{target.id}` main file does not match its generated entrypoint"
           runtimeEntrypointsOk := false
-        if entrypoint.path.extension != some "lean" then
+        if !isLeanSourcePath entrypoint.path then
           IO.println s!"pdd configuration violation: runtime target `{target.id}` generated entrypoint must be a .lean file"
           runtimeEntrypointsOk := false
         if entrypoint.moduleName.isEmpty then
@@ -344,7 +372,7 @@ def Project.validateStaticConfiguration (project : Project) : IO Bool := do
 def Project.validateGeneratedFiles (project : Project) (files : List GeneratedFile) : IO Bool := do
   let staticOk ← project.validateStaticConfiguration
   let generatedPaths := normalizedGeneratedPaths files
-  let pathsOk ← checkNoDuplicateStrings "generated file paths" generatedPaths true
+  let pathsOk ← validateGeneratedPaths files
   let ownershipOk ←
     match project.sourcePolicy? with
     | none => pure true
@@ -410,11 +438,47 @@ def Project.checkPolicy (project : Project) (includeLlm : Bool := true) : IO Boo
   project.checkPolicyWithGeneratedPaths
     (normalizedGeneratedPaths generated) includeLlm
 
+/-- Generation-only projects are useful, but cannot claim a verification gate.
+Full gates also require a full target and coverage of generated certificates. -/
+def Project.validateVerificationScope (project : Project)
+    (includeLlm : Bool := true) : IO Bool := do
+  let selected := project.verificationTargets.filter fun target =>
+    includeLlm || target.scope == .nonLlm
+  let mut ok := true
+  if project.sourcePolicy?.isNone then
+    IO.println "pdd configuration violation: verification requires an artifact source policy"
+    ok := false
+  if selected.isEmpty then
+    IO.println "pdd configuration violation: verification scope has no verification targets"
+    ok := false
+  if includeLlm then
+    let full := selected.filter (·.scope == .full)
+    if full.isEmpty then
+      IO.println "pdd configuration violation: full verification requires a full-scope target"
+      ok := false
+    let checked := full.flatMap fun target =>
+      target.assumptionCheck?.map (fun check =>
+        (project.materializeAssumptionCheck check).declarations) |>.getD []
+    for declaration in project.verifiedDeclarations do
+      if !checked.contains declaration then
+        IO.println s!"pdd configuration violation: generated certificate `{declaration}` has no full-scope assumption audit"
+        ok := false
+    if let some roots := project.applicationRoots? then
+      if !(full.any fun target =>
+          target.artifact.rootModule == roots.layout.moduleName "Verified") then
+        IO.println "pdd configuration violation: full verification must check the generated Verified root"
+        ok := false
+  pure ok
+
 def VerificationTarget.run (target : VerificationTarget) : IO Bool := do
   let buildOk ← runLakeBuild target.artifact.buildTarget
   if !buildOk then
     pure false
   else
+    -- A configured build target may be unrelated to the audited module.
+    -- Rebuild the exact root and its dependencies before loading its OLean.
+    let auditRootOk ← runLakeBuild target.artifact.rootModule
+    if !auditRootOk then return false
     let rootOk ← runLeanTrustZero target.artifact.trustZeroFile
     if !rootOk then
       pure false
@@ -423,28 +487,65 @@ def VerificationTarget.run (target : VerificationTarget) : IO Bool := do
       | none => pure true
       | some check =>
           IO.println s!"pdd.trust: checking the declared external assumptions for `{target.id}`"
-          runLeanTrustZero check.generatedFile.toString
+          check.audit
 
-def Project.check (project : Project) (includeLlm : Bool := true) : IO Bool := do
+private def Project.usesPreparedEdition (project : Project) : IO Bool := do
+  if !project.surfaceHistory || !(← (System.FilePath.mk "release.lock").pathExists) then return false
+  let lock ← IO.ofExcept <| Lean.Json.parse (← IO.FS.readFile "release.lock")
+  return (lock.getObjValAs? String "kind").toOption == some "prepared" &&
+    (lock.getObjValAs? String "edition").isOk
+
+def Project.check (project : Project) (includeLlm : Bool := true)
+    (restored : Option (String × String) := none) : IO Bool := do
+  if !(← project.validateVerificationScope includeLlm) then
+    return false
+  -- The active implementation and its full verification root belong to the
+  -- prepared edition. The shared source tree supplies the approved contracts.
+  let checkTemplateImpl := includeLlm && !(← project.usesPreparedEdition)
+  for archive in project.releaseArchives do
+    let args := ["verify", archive.revision, archive.path.toString, archive.sha256, "--linked"]
+    if (← runReleaseArchive args) != 0 then
+      return false
   let generated ← project.collectGeneratedFiles
   let generatedConfigurationOk ← project.validateGeneratedFiles generated
   let generatedOk ←
     if generatedConfigurationOk then
-      -- Generated files are overwritten on every gate invocation by design.
-      writeGeneratedFiles generated
+      -- The restored workspace must still match its frozen input bytes.
+      if restored.isNone then writeGeneratedFiles generated
       checkGeneratedFiles generated
     else
       pure false
   let policyOk ← project.checkPolicyWithGeneratedPaths
-    (normalizedGeneratedPaths generated) includeLlm
-  if !(generatedConfigurationOk && generatedOk && policyOk) then
+    (normalizedGeneratedPaths generated) checkTemplateImpl
+  let nonLlmRoots := (project.verificationTargets.filter fun target =>
+    target.scope == .nonLlm).map fun target => target.artifact.rootModule
+  let verificationRoots := (project.verificationTargets.filter fun target =>
+    checkTemplateImpl || target.scope == .nonLlm).map fun target => target.artifact.rootModule
+  let verificationRootsOk ← match project.sourcePolicy? with
+    | none => pure false
+    | some policy => policy.checkVerificationRoots verificationRoots nonLlmRoots
+  if !(generatedConfigurationOk && generatedOk && policyOk && verificationRootsOk) then
     IO.println s!"pdd.check: project `{project.name}` stopped before Lean verification"
     pure false
   else
+    if project.surfaceHistory then
+      let release := match restored with
+        | none => ["release", "check-local"]
+        | some (manifest, pin) => ["release", "check-restored", manifest, pin]
+      for args in ([["spec", "check"]] ++ (if includeLlm then [release] else [])) do
+        let proc ← IO.Process.spawn {
+          cmd := ← lakeExecutable
+          args := #["exe", "pdd_core/PddHistoryTool"] ++ args.toArray
+          env := lakeChildEnv }
+        if (← proc.wait) != 0 then return false
     let mut verifiedOk := true
     for target in project.verificationTargets do
-      if includeLlm || target.scope == .nonLlm then
-        verifiedOk := (← target.run) && verifiedOk
+      if checkTemplateImpl || target.scope == .nonLlm then
+        let effective : VerificationTarget :=
+          { target with
+            assumptionCheck? := target.assumptionCheck?.map
+              project.materializeAssumptionCheck }
+        verifiedOk := (← effective.run) && verifiedOk
     if verifiedOk then
       let scope := if includeLlm then "full" else "non-LLM"
       IO.println s!"pdd.check: project `{project.name}` passed the {scope} gate"
@@ -462,6 +563,7 @@ def runRuntimeProcess (target : RuntimeTarget) (args : List String) : IO UInt32 
     let child ← IO.Process.spawn {
       cmd := lake
       args := #["env", "lean", "--run", target.mainFile] ++ args.toArray
+      env := lakeChildEnv
     }
     child.wait
 
@@ -480,6 +582,12 @@ def Project.runTarget (project : Project) (id : String) (args : List String) : I
         if !(← project.check includeLlm) then
           IO.eprintln s!"runtime target {id} was not started because verification failed"
           pure 1
+        else if ← project.usesPreparedEdition then
+          let child ← IO.Process.spawn {
+            cmd := ← lakeExecutable
+            args := #["exe", target.buildTarget] ++ args.toArray
+            env := lakeChildEnv }
+          child.wait
         else
           runRuntimeProcess target args
 

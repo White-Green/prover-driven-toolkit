@@ -3,9 +3,14 @@ import PddPersist.Program
 import PddPersist.History
 import PddPersist.Backend
 import PddPersist.Refinement
+import PddPersist.ObservedCommit
 import PddPersist.Runtime
 import PddPersist.Total
 import PddPersist.Projection
 import PddPersist.Durability
+import PddPersist.Deployment
+import PddPersist.DeploymentProtocol
+import PddPersist.Evolution
+import PddPersist.Maintenance
 import PddPersist.Upgrade
 import PddPersist.Project

@@ -4,6 +4,7 @@
 !/pdd-clock/
 !/pdd-core/
 !/pdd-crypto/
+!/pdd-evolution/
 !/pdd-http/
 !/pdd-persist/
 !/pdd-persist-filesystem/

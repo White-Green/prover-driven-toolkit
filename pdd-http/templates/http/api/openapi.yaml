@@ -1,0 +1,22 @@
+openapi: 3.1.0
+info:
+  title: Health check
+  version: '1.0'
+paths:
+  /health:
+    get:
+      operationId: health
+      x-pdd:
+        leanStatement:
+          name: App.HealthSpec
+          statement: 'out = Std.Http.Status.noContent'
+      responses:
+        '204':
+          description: Ready
+        '400':
+          description: Invalid HTTP request
+        '500':
+          description: Internal failure
+          x-pdd:
+            failure:
+              when: 'True'

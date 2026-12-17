@@ -6,41 +6,14 @@ namespace PddPersistSQLite.Service
 
 open SQLiteFormal
 
-structure StatementExecution where
-  statement : BoundStatement
-  result : StatementResult
+abbrev StatementExecution := Transactions.StatementExecution
 
-/-- Formal execution of the exact continuation consumed by the native runtime. -/
-inductive TransactionProgramRuns :
-    TransactionProgram result ->
-    DatabaseState ->
-    Except PddPersist.Failure result ->
-    DatabaseState ->
-    List StatementExecution ->
-    Prop where
-  | pure
-      (value : result)
-      (state : DatabaseState) :
-      TransactionProgramRuns (.pure value) state (.ok value) state []
-  | abort
-      (failure : PddPersist.Failure)
-      (state : DatabaseState) :
-      TransactionProgramRuns (.abort failure) state (.error failure) state []
-  | step
-      (statement : BoundStatement)
-      (next : StatementResult -> TransactionProgram result)
-      (before middle after : DatabaseState)
-      (observed : StatementResult)
-      (outcome : Except PddPersist.Failure result)
-      (tail : List StatementExecution)
-      (statementRuns :
-        StatementStep before statement observed middle)
-      (continuationRuns :
-        TransactionProgramRuns (next observed) middle outcome after tail) :
-      TransactionProgramRuns
-        (.step statement next)
-        before outcome after
-        ({ statement := statement, result := observed } :: tail)
+abbrev TransactionProgramRuns {result : Type} :=
+  @Transactions.Runs PddPersist.Failure result
+
+namespace TransactionProgramRuns
+export SQLiteFormal.Transactions.Runs (pure abort step)
+end TransactionProgramRuns
 
 def SuccessfulTransactionRuns
     (program : TransactionProgram result)
@@ -305,15 +278,5 @@ def TransactionSatisfies
     contract.pre before ->
     SuccessfulTransactionRuns program before value after events ->
     contract.post before value after events
-
-structure TransactionCertificate
-    (program : TransactionProgram result)
-    (contract : TransactionContract result) : Prop where
-  satisfies : TransactionSatisfies program contract
-
-theorem transaction_satisfies
-    (certificate : TransactionCertificate program contract) :
-    TransactionSatisfies program contract :=
-  certificate.satisfies
 
 end PddPersistSQLite.Service

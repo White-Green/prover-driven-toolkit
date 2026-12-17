@@ -1,4 +1,7 @@
 import PddPersist.Refinement
+import PddPersist.DeploymentTest
+import PddPersist.MaintenanceTest
+import PddPersist.StoreRelocationTest
 
 namespace PddPersist.RefinementTest
 

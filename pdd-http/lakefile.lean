@@ -16,8 +16,31 @@ lean_lib PddHttpProfile where
 lean_exe PddHttpProfileOpenApiTest where
   root := `PddHttpProfile.OpenApiTest
 
+private def scaffoldCommand (args : List String) : ScriptM IO.Process.SpawnArgs := do
+  let ws ← getWorkspace
+  let some pkg := ws.findPackageByName? `pdd_http | error "missing pdd_http package"
+  let src := pkg.dir / "PddHttpProfile" / "Scaffold.lean"
+  return { cmd := ws.lakeEnv.lean.lean.toString
+           args := #["--run", src.toString, pkg.dir.toString] ++ args.toArray }
+
+/-- Copy the ordinary Lake project under templates/http to a new or empty directory. -/
+script init args do
+  let child ← IO.Process.spawn (← scaffoldCommand args)
+  child.wait
+
 @[test_driver]
 script tests do
+  IO.FS.withTempDir fun dir => do
+    let app := dir / "example app"
+    IO.FS.createDir app
+    let command ← scaffoldCommand [app.toString]
+    let created ← IO.Process.output command
+    unless created.exitCode == 0 do error created.stderr
+    let input := app / "api" / "openapi.yaml"
+    IO.FS.writeFile input "local edits"
+    let repeated ← IO.Process.output command
+    unless repeated.exitCode != 0 && (← IO.FS.readFile input) == "local edits" do
+      error "init did not protect an existing application"
   let child ← IO.Process.spawn {
     cmd := "lake"
     args := #["exe", "PddHttpProfileOpenApiTest"]

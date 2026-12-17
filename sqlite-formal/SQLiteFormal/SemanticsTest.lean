@@ -73,6 +73,29 @@ private def expectUnsupported
   | .selected _ _ => fail label "unsupported statement returned rows"
   | .changed _ => fail label "unsupported statement changed rows"
 
+private def checkIds (label : String) (rows : List Row) (expected : List Int) : IO Unit := do
+  let ids ← rows.mapM fun row => do
+    match row.cell? "id" with
+    | some (.integer n) => pure n
+    | _ => fail label "missing id"
+  unless ids == expected do fail label s!"expected {expected}, got {ids}"
+
+private def insertId (id : Int) : BoundStatement :=
+  { statement := .insert {
+      table := "semantic_cases"
+      values := [("id", .value (.integer id)), ("nullable", .value .null),
+                 ("label", .value (.text "order"))] } }
+
+private def adaptive (commit : Bool) : Transactions.Program String Unit := do
+  match ← Transactions.Program.executeRaw (insertId 7) with
+  | .changed 1 =>
+    if commit then pure () else .abort "cancel"
+  | _ => .abort "insert failed"
+
+example (db : DatabaseState) :
+    Transactions.Runs (Transactions.Program.abort "cancel" : Transactions.Program String Unit)
+      db (.error "cancel") db [] := .abort _ _
+
 private def expectConstraintViolation
     (label : String)
     (actual : StatementResult)
@@ -153,7 +176,17 @@ private def runtimeDifferentialChecks : IO Unit := do
     { table := "semantic_cases"
       projection := ["id"]
       orderBy := [{ expr := .column { column := "id" } }] }
-  match selectRows
+  match ← Runtime.runProgram connection .immediate (adaptive false) with
+  | .error "cancel" => pure ()
+  | _ => fail "adaptive transaction rollback" "unexpected result"
+  expectSelectedCount "adaptive write rolled back" 1 <|
+    ← Runtime.executeStatement connection {statement := .select ordered}
+  match ← Runtime.runProgram connection .immediate (adaptive true) with
+  | .ok () => pure ()
+  | _ => fail "adaptive transaction commit" "unexpected result"
+  expectStatementSucceeded "negative primary key" <|
+    ← Runtime.executeStatement connection (insertId (-4))
+  let table : TableState :=
       { schema :=
           { name := "semantic_cases"
             columns := [
@@ -162,15 +195,69 @@ private def runtimeDifferentialChecks : IO Unit := do
                 notNull := true
                 primaryKey := true }
             ] }
-        rows := [{ cells := [("id", .integer 1)] }] }
-      [] ordered with
-  | .error (.unsupported _) => pure ()
-  | .error error =>
-      fail "formal ORDER BY rejection" s!"expected unsupported, got {repr error}"
-  | .ok _ =>
-      fail "formal ORDER BY rejection" "unsupported statement returned rows"
-  expectUnsupported "runtime ORDER BY rejection" <|
-    ← Runtime.executeStatement connection { statement := .select ordered }
+        rows := [1, 7, -4].map (fun n => { cells := [("id", .integer n)] }) }
+  let latest : SelectStmt := {ordered with
+    orderBy := [⟨.column {table := some ordered.table, column := "id"}, false⟩]
+    limit := some 1}
+  for (stmt, expected) in [(ordered, [-4, 1, 7]), (latest, [7])] do
+    match selectRows table [] stmt with
+    | .ok rows => checkIds "formal ORDER BY" rows expected
+    | .error error => fail "formal ORDER BY" (reprStr error)
+    match ← Runtime.executeStatement connection {statement := .select stmt} with
+    | .selected _ rows => checkIds "native ORDER BY" rows expected
+    | _ => fail "native ORDER BY" "missing rows"
+  for invalid in [{ordered with orderBy := [⟨.column {column := "nullable"}, true⟩]},
+                  {ordered with orderBy := ordered.orderBy ++ ordered.orderBy}] do
+    match selectRows table [] invalid with
+    | .error (.unsupported _) => pure ()
+    | _ => fail "formal ORDER BY rejection" "expected unsupported"
+    expectUnsupported "runtime ORDER BY rejection" <|
+      ← Runtime.executeStatement connection {statement := .select invalid}
+  for n in [(-9223372036854775808 : Int), 9223372036854775807] do
+    expectStatementSucceeded "int64 endpoint" (← Runtime.executeStatement connection (insertId n))
+  for n in [(-9223372036854775809 : Int), 9223372036854775808] do
+    match ← Runtime.executeStatement connection (insertId n) with
+    | .failed (.typeMismatch _) => pure ()
+    | _ => fail "out of range" "integer overflow did not report a type mismatch"
+  let value := "a\x00日本語\x00b"
+  expectStatementSucceeded "embedded NUL insert" (← Runtime.executeStatement connection {
+    statement := .insert {
+      table := "semantic_cases"
+      values := [("id", .value (.integer 42)), ("label", .parameter "text")] }
+    parameters := [⟨"text", .text value⟩] })
+  match ← Runtime.executeStatement connection { statement := .select {
+      table := "semantic_cases", projection := ["label"]
+      whereExpr := some (.binary .eq (.column {column := "label"}) (.value (.text value))) } } with
+  | .selected _ [{ cells := [("label", .text actual)] }] =>
+    unless actual == value do fail "embedded NUL roundtrip" "SQLite text truncated"
+  | _ => fail "embedded NUL lookup" "expected exactly one matching TEXT row"
+  expectSelectedCount "short text is distinct" 0 <| ← Runtime.executeStatement connection {
+    statement := .select {
+      table := "semantic_cases", projection := ["id"]
+      whereExpr := some (.binary .eq (.column {column := "label"}) (.value (.text "a"))) } }
+  let shift := fun (op : BinaryOp) (delta : Int) (whereExpr : Option Expr) =>
+    ({ statement := .update {
+       table := "semantic_cases"
+       assignments := [("id", .binary op (.column {column := "id"}) (.value (.integer delta)))]
+       whereExpr } } : BoundStatement)
+  expectUnsupported "unit shift without transaction" <|
+    ← Runtime.executeStatement connection (shift .add 1 none)
+  Runtime.withTransaction connection .immediate fun tx => do
+    for op in [BinaryOp.add, .sub] do
+      match ← tx.execute (shift op 1 none) with
+      | .failed (.typeMismatch _) => pure ()
+      | _ => fail "unit shift" "expected guarded overflow on one row to stop the whole statement"
+    expectUnsupported "unsupported arithmetic" <| ← tx.execute (shift .add 2 none)
+    let byId := fun (id : Int) =>
+      some (Expr.binary .eq (.column {column := "id"}) (.value (.integer id)))
+    for (op, id) in [(BinaryOp.add, (42 : Int)), (.sub, 43)] do
+      match ← tx.execute (shift op 1 (byId id)) with
+      | .changed 1 => pure ()
+      | _ => fail "unit shift" "the range check must respect the WHERE clause"
+    match ← tx.execute {statement := .select ordered} with
+    | .selected _ rows =>
+      checkIds "unit shifts" rows [-9223372036854775808, -4, 1, 7, 42, 9223372036854775807]
+    | _ => fail "unit shifts" "unexpected readback"
 
 private def runtimeConfigurationChecks : IO Unit := do
   let rejected ←

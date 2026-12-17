@@ -29,13 +29,12 @@ Its interpreter owns the dummy password verifier, so a missing account
 performs password work but cannot authenticate.
 
 `PddCrypto.ServiceSemantics` gives functional semantics for each operation.
-`PddCrypto.Trusted.service_runtime_refines_semantics` is the explicit native
-functional boundary. `nativeRuntimeSecurityProfile` declares the intended
-provider, algorithms, work factors, and password-hash profile version; the
-current functional axiom does not itself prove that this declaration describes
-the linked native provider or its entropy source. This package intentionally
-makes no computational-security claim until PDD has a cost semantics and a
-probabilistic polynomial-time adversary model.
+`PddCrypto.Trusted.Model` interprets those operations. `Laws` requires sound
+results and progress for operations supported by the semantics.
+`reference_laws` supplies a witness. `native_refines` derives the functional
+claim about the installed handler given its explicit `Realizes` assumption.
+`nativeRuntimeSecurityProfile` declares the provider, algorithms, work factors
+and password-hash profile version selected by the application.
 
 Password hashes carry an algorithm and profile version so old and new formats
 can coexist during an algorithm migration. The pure reference implementation

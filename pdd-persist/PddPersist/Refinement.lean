@@ -2,22 +2,23 @@ import PddPersist.Backend
 
 namespace PddPersist
 
-structure Representation
-    (spec : PddCore.ActionSpec)
-    (backend : Backend Op) where
-  relates : backend.PhysicalState -> spec.State -> Prop
+/-- A property of an external state, independent of its storage backend. -/
+abbrev StatePred (World : Type u) := World → Prop
+
+/-- The external states that represent each surface value. -/
+abbrev Representation (Surface : Type u) (World : Type v) := Surface → StatePred World
 
 structure InitialStates
     (spec : PddCore.ActionSpec)
     (backend : Backend Op) where
-  logical : spec.State -> Prop
-  physical : backend.PhysicalState -> Prop
+  logical : StatePred spec.State
+  physical : StatePred backend.PhysicalState
 
 structure Invariants
     (spec : PddCore.ActionSpec)
     (backend : Backend Op) where
-  logical : spec.State -> Prop := fun _ => True
-  physical : backend.PhysicalState -> Prop := fun _ => True
+  logical : StatePred spec.State := fun _ => True
+  physical : StatePred backend.PhysicalState := fun _ => True
 
 /--
 Concrete and logical completions represent the same externally visible return.
@@ -85,21 +86,36 @@ def InitialStatesNonempty
 
 def InitialRepresented
     (initial : InitialStates spec backend)
-    (representation : Representation spec backend)
+    (representation : Representation spec.State backend.PhysicalState)
     : Prop :=
   ∀ physical,
     initial.physical physical ->
     ∃ logical,
       initial.logical logical
-      ∧ representation.relates physical logical
+      ∧ representation logical physical
 
 def RepresentationUnambiguous
-    (representation : Representation spec backend)
+    (representation : Representation Surface World)
     : Prop :=
   ∀ physical left right,
-    representation.relates physical left ->
-    representation.relates physical right ->
+    representation left physical ->
+    representation right physical ->
     left = right
+
+/-- Derive the observable surface from the read-only program installed in the application.
+    A successful observation must exist and every successful read at this cut must return
+    the same value without changing the world. `none` records an unavailable read. -/
+def Representation.ofReader (model : PddCore.ExecutionModel m) (read : m (Option Surface)) :
+    Representation Surface model.State := fun value before =>
+  (∃ trace, model.runs read before (some value) before trace) ∧
+  ∀ observed after trace, model.runs read before (some observed) after trace →
+    observed = value ∧ after = before
+
+theorem Representation.ofReader_unambiguous (model : PddCore.ExecutionModel m)
+    (read : m (Option Surface)) : RepresentationUnambiguous (Representation.ofReader model read) := by
+  intro before left right hl hr
+  obtain ⟨trace, run⟩ := hl.1
+  exact (hr.2 left before trace run).1
 
 def ReachablePhysical
     (backend : Backend Op)
@@ -116,22 +132,22 @@ def ReachableCoverage
     (backend : Backend Op)
     (compiler : Compiler spec Op)
     (initial : InitialStates spec backend)
-    (representation : Representation spec backend)
+    (representation : Representation spec.State backend.PhysicalState)
     : Prop :=
   ∀ physical,
     ReachablePhysical backend compiler initial physical ->
-    ∃ logical, representation.relates physical logical
+    ∃ logical, representation logical physical
 
 def CompiledExecutionsExist
     (backend : Backend Op)
     (compiler : Compiler spec Op)
-    (representation : Representation spec backend)
+    (representation : Representation spec.State backend.PhysicalState)
     (invariants : Invariants spec backend)
     : Prop :=
   ∀ invocations physicalBefore,
     (invocations.map fun invocation => invocation.context.id).Nodup ->
     (∃ logicalBefore,
-      representation.relates physicalBefore logicalBefore) ->
+      representation logicalBefore physicalBefore) ->
     invariants.physical physicalBefore ->
     ∃ physicalAfter concreteHistory,
       CompiledConcurrentRuns backend compiler invocations
@@ -140,10 +156,10 @@ def CompiledExecutionsExist
 def OneInvocationRefines
     (backend : Backend Op)
     (compiler : Compiler spec Op)
-    (representation : Representation spec backend)
+    (representation : Representation spec.State backend.PhysicalState)
     : Prop :=
   ∀ invocation logicalBefore physicalBefore physicalAfter concreteHistory,
-    representation.relates physicalBefore logicalBefore ->
+    representation logicalBefore physicalBefore ->
     CompiledConcurrentRuns backend compiler [invocation]
       physicalBefore physicalAfter concreteHistory ->
     ∃ logicalHistory,
@@ -151,7 +167,7 @@ def OneInvocationRefines
       ∧ logicalHistory.initial = logicalBefore
       ∧ PddCore.ProtocolConcurrentRuns
         (logicalProtocolSemantics spec) logicalHistory
-      ∧ representation.relates physicalAfter logicalHistory.final
+      ∧ representation logicalHistory.final physicalAfter
       ∧ ObservableHistoryRefines backend concreteHistory logicalHistory
 
 def LogicalInvariantPreserved
@@ -183,13 +199,13 @@ def InitialInvariantsHold
 
 /--
 The end-to-end statement starts from a reviewed physical initial-state predicate.
-`representation.relates` is produced in the conclusion; callers cannot assume it.
+`representation` is produced in the conclusion; callers cannot assume it.
 -/
 def AllConcreteExecutionsRefine
     (backend : Backend Op)
     (compiler : Compiler spec Op)
     (initial : InitialStates spec backend)
-    (representation : Representation spec backend)
+    (representation : Representation spec.State backend.PhysicalState)
     (allowedLogicalHistory : PersistenceHistoryProperty spec)
     : Prop :=
   ∀ invocations physicalBefore physicalAfter concreteHistory,
@@ -199,18 +215,18 @@ def AllConcreteExecutionsRefine
     ∃ logicalHistory,
       logicalHistory.invocations = invocations
       ∧ initial.logical logicalHistory.initial
-      ∧ representation.relates physicalBefore logicalHistory.initial
+      ∧ representation logicalHistory.initial physicalBefore
       ∧ PddCore.ProtocolConcurrentRuns
         (logicalProtocolSemantics spec) logicalHistory
       ∧ allowedLogicalHistory logicalHistory
-      ∧ representation.relates physicalAfter logicalHistory.final
+      ∧ representation logicalHistory.final physicalAfter
       ∧ ObservableHistoryRefines backend concreteHistory logicalHistory
 
 structure RefinementCertificate
     (backend : Backend Op)
     (compiler : Compiler spec Op)
     (initial : InitialStates spec backend)
-    (representation : Representation spec backend)
+    (representation : Representation spec.State backend.PhysicalState)
     (invariants : Invariants spec backend)
     (allowedLogicalHistory : PersistenceHistoryProperty spec) where
   initialStatesNonempty :
@@ -245,7 +261,7 @@ structure SuccessfulRefinementCertificate
     (backend : Backend Op)
     (compiler : Compiler spec Op)
     (initial : InitialStates spec backend)
-    (representation : Representation spec backend)
+    (representation : Representation spec.State backend.PhysicalState)
     (allowedLogicalHistory : PersistenceHistoryProperty spec) where
   initialStatesNonempty :
     InitialStatesNonempty initial
@@ -256,21 +272,5 @@ structure SuccessfulRefinementCertificate
   successfulExecutionsRefine :
     AllConcreteExecutionsRefine backend compiler initial representation
       allowedLogicalHistory
-
-theorem all_successful_concrete_executions_refine
-    (certificate :
-      SuccessfulRefinementCertificate backend compiler initial representation
-        allowedLogicalHistory) :
-    AllConcreteExecutionsRefine backend compiler initial representation
-      allowedLogicalHistory :=
-  certificate.successfulExecutionsRefine
-
-theorem all_concrete_executions_refine
-    (certificate :
-      RefinementCertificate backend compiler initial representation invariants
-        allowedLogicalHistory) :
-    AllConcreteExecutionsRefine backend compiler initial representation
-      allowedLogicalHistory :=
-  certificate.globalHistoryRefinement
 
 end PddPersist

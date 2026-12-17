@@ -4,6 +4,7 @@ open Lake DSL
 package pdd_persist where
 
 require pdd_core from "../pdd-core"
+require pdd_evolution from "../pdd-evolution"
 
 @[default_target]
 lean_lib PddPersist where

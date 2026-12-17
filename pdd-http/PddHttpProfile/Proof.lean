@@ -24,17 +24,17 @@ Unfolds the head declaration of proposition-valued local hypotheses. Equality
 and other kernel propositions are left untouched.
 -/
 elab "pdd_unfold_property_hypotheses" : tactic => withMainContext do
-  let candidates := (← getLCtx).foldl (fun candidates localDeclaration =>
-    if localDeclaration.isImplementationDetail then
-      candidates
-    else
-      match localDeclaration.type.getAppFn with
-      | .const declaration _ =>
-          if declaration.toString.startsWith "Pdd" then
-            (localDeclaration.userName, declaration) :: candidates
-          else
-            candidates
-      | _ => candidates) []
+  let env ← getEnv
+  let mut candidates := []
+  for localDeclaration in ← getLCtx do
+    if localDeclaration.isImplementationDetail then continue
+    let .const declaration _ := localDeclaration.type.getAppFn | continue
+    let some (.defnInfo _) := env.find? declaration | continue
+    let owner := (env.getModuleIdxFor? declaration).map
+      (fun idx => env.header.moduleNames[idx.toNat]!) |>.getD env.mainModule
+    if [`Init, `Std, `Lean].contains owner.getRoot then continue
+    if ← Meta.isProp localDeclaration.type then
+      candidates := (localDeclaration.userName, declaration) :: candidates
   let mut goal ← getMainGoal
   -- `unfoldLocalDecl` may replace declarations after the selected one.  Resolve
   -- each saved user name again in the context belonging to the current goal.

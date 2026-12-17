@@ -1,0 +1,2 @@
+# Historical consumers compare these edition-specific contracts byte for byte.
+PddPersistSQLite/History/*.lean text eol=lf

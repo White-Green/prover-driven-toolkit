@@ -26,7 +26,7 @@ def RuntimeExecutionRefines
     (backend : Backend Op)
     (compiler : Compiler spec Op)
     (initial : InitialStates spec backend)
-    (representation : Representation spec backend)
+    (representation : Representation spec.State backend.PhysicalState)
     (allowedLogicalHistory : PersistenceHistoryProperty spec)
     (logicalInvocations : List (PddCore.Invocation (StoreEffect spec)))
     (before after : backend.PhysicalState)
@@ -38,11 +38,11 @@ def RuntimeExecutionRefines
     ∧ observedCompletions = backend.completions concreteHistory
     ∧ logicalHistory.invocations = logicalInvocations
     ∧ initial.logical logicalHistory.initial
-    ∧ representation.relates before logicalHistory.initial
+    ∧ representation logicalHistory.initial before
     ∧ PddCore.ProtocolConcurrentRuns
       (logicalProtocolSemantics spec) logicalHistory
     ∧ allowedLogicalHistory logicalHistory
-    ∧ representation.relates after logicalHistory.final
+    ∧ representation logicalHistory.final after
     ∧ ObservableHistoryRefines backend concreteHistory logicalHistory
 
 theorem runtime_execution_refines

@@ -149,14 +149,12 @@ def GeneratedModuleConfig.file (config : GeneratedModuleConfig) : GeneratedFile 
 
 /-- Conventional locations and module names for one generated application. -/
 structure ApplicationModuleLayout where
-  rootNamespace : String
   generatedNamespace : String
   generatedDirectory : System.FilePath
 
 def ApplicationModuleLayout.forRoot
     (rootNamespace : String) : ApplicationModuleLayout :=
-  { rootNamespace
-    generatedNamespace := rootNamespace ++ ".Generated"
+  { generatedNamespace := rootNamespace ++ ".Generated"
     generatedDirectory :=
       System.FilePath.mk (rootNamespace.replace "." "/" ++ "/Generated") }
 

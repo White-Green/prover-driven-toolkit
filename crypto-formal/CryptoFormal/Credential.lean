@@ -11,7 +11,6 @@ verifiers, and carriers.
 -/
 opaque CredentialHandle : Type
 opaque CredentialVerifier : Type
-opaque CredentialCarrier : Type
 
 structure IssuedCredential (Principal Purpose : Type) where
   handle : CredentialHandle

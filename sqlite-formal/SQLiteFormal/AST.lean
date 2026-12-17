@@ -25,6 +25,13 @@ inductive Value where
   | blob (value : ByteArray)
 deriving Repr
 
+structure Row where
+  cells : List (ColumnName × Value)
+deriving Repr
+
+def Row.cell? (row : Row) (name : ColumnName) : Option Value :=
+  (row.cells.find? fun cell => cell.fst == name).map Prod.snd
+
 inductive UnaryOp where
   | not
   | negate
@@ -116,6 +123,8 @@ structure DeleteStmt where
 deriving Repr
 
 inductive Statement where
+  /-- Whether the main database contains any user-created schema objects. -/
+  | schemaIsEmpty
   | select (stmt : SelectStmt)
   | insert (stmt : InsertStmt)
   | update (stmt : UpdateStmt)

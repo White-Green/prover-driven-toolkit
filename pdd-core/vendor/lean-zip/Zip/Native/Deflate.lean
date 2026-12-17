@@ -1,0 +1,732 @@
+import Zip.Native.BitWriter
+import Zip.Native.Inflate
+
+/-!
+  Pure Lean DEFLATE compressor.
+
+  Level 0: stored blocks (uncompressed).
+  Level 1: greedy LZ77 matching with fixed Huffman codes.
+  Level 2: lazy LZ77 matching with fixed Huffman codes.
+-/
+
+namespace Zip.Native.Deflate
+
+/-- Maximum data bytes per stored block (2^16 - 1). -/
+private def maxBlockSize : Nat := 65535
+
+/-- Compress data into raw DEFLATE stored blocks (level 0).
+    Splits into blocks of at most 65535 bytes. Each block has:
+    - 1 byte: BFINAL (bit 0) | BTYPE=00 (bits 1-2), rest zero
+    - 2 bytes LE: LEN (number of data bytes)
+    - 2 bytes LE: NLEN (one's complement of LEN)
+    - LEN bytes: raw data
+
+    Empty input produces one final stored block with LEN=0. -/
+def deflateStored (data : ByteArray) : ByteArray := Id.run do
+  let mut result := ByteArray.empty
+  if data.size == 0 then
+    -- Empty: one final stored block with LEN=0
+    result := result.push 0x01  -- BFINAL=1, BTYPE=00
+    result := result.push 0x00  -- LEN low
+    result := result.push 0x00  -- LEN high
+    result := result.push 0xFF  -- NLEN low
+    result := result.push 0xFF  -- NLEN high
+    return result
+  let mut pos := 0
+  while pos < data.size do
+    let remaining := data.size - pos
+    let blockSize := min remaining maxBlockSize
+    let isFinal := pos + blockSize >= data.size
+    -- Header byte: BFINAL (bit 0), BTYPE=00 (bits 1-2)
+    result := result.push (if isFinal then 0x01 else 0x00)
+    -- LEN (16-bit LE)
+    let len := blockSize.toUInt16
+    result := result.push (len &&& 0xFF).toUInt8
+    result := result.push ((len >>> 8) &&& 0xFF).toUInt8
+    -- NLEN (one's complement of LEN, 16-bit LE)
+    let nlen := len ^^^ 0xFFFF
+    result := result.push (nlen &&& 0xFF).toUInt8
+    result := result.push ((nlen >>> 8) &&& 0xFF).toUInt8
+    -- Raw data
+    result := result ++ data.extract pos (pos + blockSize)
+    pos := pos + blockSize
+  return result
+
+/-- Compute canonical Huffman codewords from code lengths (RFC 1951 §3.2.2).
+    Returns array indexed by symbol of (codeword, code_length).
+    Assumes all non-zero lengths are ≤ `maxBits` (15 for DEFLATE). -/
+def canonicalCodes (lengths : Array UInt8) (maxBits : Nat := 15) :
+    Array (UInt16 × UInt8) :=
+  let lsList := lengths.toList.map UInt8.toNat
+  let blCount := Huffman.Spec.countLengths lsList maxBits
+  let ncNat := Huffman.Spec.nextCodes blCount maxBits
+  let nextCode : Array UInt32 := ncNat.map fun n => n.toUInt32
+  go lengths nextCode 0 (Array.replicate lengths.size (0, 0))
+where
+  go (lengths : Array UInt8) (nextCode : Array UInt32) (i : Nat)
+      (result : Array (UInt16 × UInt8)) : Array (UInt16 × UInt8) :=
+    if h : i < lengths.size then
+      let len := lengths[i]
+      if len > 0 then
+        if hlen : len.toNat < nextCode.size then
+          let code := nextCode[len.toNat]
+          let result' := result.set! i (code.toUInt16, len)
+          let nextCode' := nextCode.set! len.toNat (code + 1)
+          go lengths nextCode' (i + 1) result'
+        else
+          go lengths nextCode (i + 1) result
+      else
+        go lengths nextCode (i + 1) result
+    else result
+  termination_by lengths.size - i
+
+def fixedLitCodes : Array (UInt16 × UInt8) :=
+  canonicalCodes Inflate.fixedLitLengths
+
+def fixedDistCodes : Array (UInt16 × UInt8) :=
+  canonicalCodes Inflate.fixedDistLengths
+
+/-- `canonicalCodes.go` preserves array size. -/
+private theorem canonicalCodes_go_size (lengths : Array UInt8) (nextCode : Array UInt32)
+    (i : Nat) (result : Array (UInt16 × UInt8)) (hrs : result.size = lengths.size) :
+    (canonicalCodes.go lengths nextCode i result).size = lengths.size := by
+  unfold canonicalCodes.go
+  by_cases hi : i < lengths.size
+  · simp only [hi, ↓reduceDIte]
+    by_cases hlen : lengths[i] > 0
+    · simp only [hlen, ↓reduceIte]
+      by_cases hnc : lengths[i].toNat < nextCode.size
+      · simp only [hnc, ↓reduceDIte]
+        exact canonicalCodes_go_size lengths _ (i + 1) _ (by
+          simp only [Array.set!_eq_setIfInBounds, Array.setIfInBounds]
+          split <;> simp [Array.size_set, hrs])
+      · simp only [show ¬(lengths[i].toNat < nextCode.size) from hnc, ↓reduceDIte]
+        exact canonicalCodes_go_size lengths nextCode (i + 1) result hrs
+    · simp only [show ¬(lengths[i] > 0) from hlen, ↓reduceIte]
+      exact canonicalCodes_go_size lengths nextCode (i + 1) result hrs
+  · simp only [show ¬(i < lengths.size) from hi, ↓reduceDIte]; exact hrs
+termination_by lengths.size - i
+
+private theorem canonicalCodes_size' (lengths : Array UInt8) (maxBits : Nat) :
+    (canonicalCodes lengths maxBits).size = lengths.size := by
+  unfold canonicalCodes
+  exact canonicalCodes_go_size lengths _ 0 _ (by simp [Array.size_replicate])
+
+@[simp] protected theorem fixedLitCodes_size : fixedLitCodes.size = 288 := by
+  show (canonicalCodes Inflate.fixedLitLengths).size = 288
+  rw [canonicalCodes_size']
+  simp [Inflate.fixedLitLengths, Array.size_append, Array.size_replicate]
+
+@[simp] protected theorem fixedDistCodes_size : fixedDistCodes.size = 32 := by
+  show (canonicalCodes Inflate.fixedDistLengths).size = 32
+  rw [canonicalCodes_size']
+  simp [Inflate.fixedDistLengths, Array.size_replicate]
+
+/-- Inner loop for `findTableCode`: linear search through base/extra tables.
+    Requires `baseTable.size ≤ extraTable.size` for safe indexing. -/
+def findTableCode.go (baseTable : Array UInt16) (extraTable : Array UInt8)
+    (value : Nat) (i : Nat) (hsize : baseTable.size ≤ extraTable.size) :
+    Option (Nat × Nat × UInt32) :=
+  if h1 : i + 1 < baseTable.size then
+    if baseTable[i + 1].toNat > value then
+      let extra := (extraTable[i]'(by omega)).toNat
+      let extraVal := (value - (baseTable[i]'(by omega)).toNat).toUInt32
+      some (i, extra, extraVal)
+    else
+      findTableCode.go baseTable extraTable value (i + 1) hsize
+  else if h2 : i < baseTable.size then
+    let extra := (extraTable[i]'(by omega)).toNat
+    let extraVal := (value - baseTable[i].toNat).toUInt32
+    some (i, extra, extraVal)
+  else
+    none
+termination_by baseTable.size - i
+
+/-- Search a base/extra table pair for the code covering `value`.
+    Returns (code_index, extra_bits_count, extra_bits_value).
+    Used for both length codes (RFC 1951 §3.2.5) and distance codes. -/
+def findTableCode (baseTable : Array UInt16) (extraTable : Array UInt8)
+    (value : Nat) (hsize : baseTable.size ≤ extraTable.size := by decide) :
+    Option (Nat × Nat × UInt32) :=
+  findTableCode.go baseTable extraTable value 0 hsize
+
+/-- Find length code for length 3–258.
+    Returns (code_index 0–28, extra_bits_count, extra_bits_value). -/
+def findLengthCode (length : Nat) : Option (Nat × Nat × UInt32) :=
+  findTableCode Inflate.lengthBase Inflate.lengthExtra length
+
+/-- Find distance code for distance 1–32768.
+    Returns (code 0–29, extra_bits_count, extra_bits_value). -/
+def findDistCode (dist : Nat) : Option (Nat × Nat × UInt32) :=
+  findTableCode Inflate.distBase Inflate.distExtra dist
+
+/-- `findTableCode.go` returns an index < baseTable.size when successful. -/
+private theorem findTableCode_go_idx_lt {baseTable : Array UInt16} {extraTable : Array UInt8}
+    {value i : Nat} {hsize : baseTable.size ≤ extraTable.size}
+    {idx extraN : Nat} {extraV : UInt32}
+    (h : findTableCode.go baseTable extraTable value i hsize = some (idx, extraN, extraV)) :
+    idx < baseTable.size := by
+  unfold findTableCode.go at h
+  split at h
+  · split at h
+    · simp only [Option.some.injEq, Prod.mk.injEq] at h; omega
+    · exact findTableCode_go_idx_lt h
+  · split at h
+    · simp only [Option.some.injEq, Prod.mk.injEq] at h; omega
+    · exact nomatch h
+termination_by baseTable.size - i
+
+/-- `findLengthCode` returns idx < 29. -/
+private theorem findLengthCode_idx_lt {len idx extraN : Nat} {extraV : UInt32}
+    (h : findLengthCode len = some (idx, extraN, extraV)) : idx < 29 :=
+  findTableCode_go_idx_lt h
+
+/-- `findDistCode` returns dIdx < 30. -/
+private theorem findDistCode_idx_lt {dist dIdx dExtraN : Nat} {dExtraV : UInt32}
+    (h : findDistCode dist = some (dIdx, dExtraN, dExtraV)) : dIdx < 30 :=
+  findTableCode_go_idx_lt h
+
+inductive LZ77Token where
+  | literal : UInt8 → LZ77Token
+  | reference : (length : Nat) → (distance : Nat) → LZ77Token
+  deriving BEq, Inhabited
+
+/-- Simple hash-based greedy LZ77 matcher.
+    Scans input left-to-right, emitting literals or back-references. -/
+def lz77Greedy (data : ByteArray) (windowSize : Nat := 32768) :
+    Array LZ77Token :=
+  if data.size < 3 then
+    (trailing data 0).toArray
+  else
+    let hashSize := 65536
+    (mainLoop data windowSize hashSize
+      (.replicate hashSize 0) (.replicate hashSize false) 0).toArray
+where
+  hash3 (data : ByteArray) (pos : Nat) (hashSize : Nat)
+      (h : pos + 2 < data.size) : Nat :=
+    let a := (data[pos]'(by omega)).toNat
+    let b := (data[pos + 1]'(by omega)).toNat
+    let c := (data[pos + 2]'(by omega)).toNat
+    ((a ^^^ (b <<< 5) ^^^ (c <<< 10)) % hashSize)
+  countMatch (data : ByteArray) (p1 p2 maxLen : Nat)
+      (h1 : p1 + maxLen ≤ data.size) (h2 : p2 + maxLen ≤ data.size) : Nat :=
+    go data p1 p2 0 maxLen h1 h2
+  go (data : ByteArray) (p1 p2 i maxLen : Nat)
+      (h1 : p1 + maxLen ≤ data.size) (h2 : p2 + maxLen ≤ data.size) : Nat :=
+    if hi : i < maxLen then
+      if (data[p1 + i]'(by omega)) == (data[p2 + i]'(by omega)) then
+        go data p1 p2 (i + 1) maxLen h1 h2
+      else i
+    else i
+  termination_by maxLen - i
+  trailing (data : ByteArray) (pos : Nat) : List LZ77Token :=
+    if h : pos < data.size then
+      .literal (data[pos]'h) :: trailing data (pos + 1)
+    else []
+  termination_by data.size - pos
+  updateHashes (data : ByteArray) (hashSize : Nat)
+      (hashTable : Array Nat) (hashValid : Array Bool)
+      (pos j matchLen : Nat) : Array Nat × Array Bool :=
+    if j < matchLen then
+      if h : pos + j + 2 < data.size then
+        let hsh := hash3 data (pos + j) hashSize h
+        updateHashes data hashSize (hashTable.set! hsh (pos + j))
+          (hashValid.set! hsh true) pos (j + 1) matchLen
+      else
+        updateHashes data hashSize hashTable hashValid pos (j + 1) matchLen
+    else
+      (hashTable, hashValid)
+  termination_by matchLen - j
+  mainLoop (data : ByteArray) (windowSize hashSize : Nat)
+      (hashTable : Array Nat) (hashValid : Array Bool) (pos : Nat) :
+      List LZ77Token :=
+    if hlt : pos + 2 < data.size then
+      let h := hash3 data pos hashSize hlt
+      if hht : h < hashTable.size then
+        if hhv : h < hashValid.size then
+          let matchPos := hashTable[h]
+          let isValid := hashValid[h]
+          let hashTable := hashTable.set! h pos
+          let hashValid := hashValid.set! h true
+          if hcond : isValid ∧ matchPos < pos ∧ pos - matchPos ≤ windowSize then
+            have hmp : matchPos < pos := hcond.2.1
+            let maxLen := min 258 (data.size - pos)
+            have hmaxLenP : pos + maxLen ≤ data.size := by omega
+            have hmaxLenM : matchPos + maxLen ≤ data.size := by omega
+            let matchLen := countMatch data matchPos pos maxLen hmaxLenM hmaxLenP
+            if hge : matchLen ≥ 3 then
+              if hle : pos + matchLen ≤ data.size then
+                have : data.size - (pos + matchLen) < data.size - pos := by omega
+                let (hashTable, hashValid) :=
+                  updateHashes data hashSize hashTable hashValid pos 1 matchLen
+                .reference matchLen (pos - matchPos) ::
+                  mainLoop data windowSize hashSize hashTable hashValid (pos + matchLen)
+              else
+                .literal (data[pos]'(by omega)) ::
+                  mainLoop data windowSize hashSize hashTable hashValid (pos + 1)
+            else
+              .literal (data[pos]'(by omega)) ::
+                mainLoop data windowSize hashSize hashTable hashValid (pos + 1)
+          else
+            .literal (data[pos]'(by omega)) ::
+              mainLoop data windowSize hashSize hashTable hashValid (pos + 1)
+        else
+          .literal (data[pos]'(by omega)) ::
+            mainLoop data windowSize hashSize hashTable hashValid (pos + 1)
+      else
+        .literal (data[pos]'(by omega)) ::
+          mainLoop data windowSize hashSize hashTable hashValid (pos + 1)
+    else
+      trailing data pos
+  termination_by data.size - pos
+  decreasing_by all_goals omega
+
+/-- Iterative (tail-recursive, Array-accumulating) version of `lz77Greedy`.
+    Same output, but does not overflow the stack on large inputs because
+    `mainLoop` and `trailing` accumulate into an `Array` parameter instead
+    of building a `List` via cons.  The existing `lz77Greedy` is preserved
+    unchanged for proofs. -/
+def lz77GreedyIter (data : ByteArray) (windowSize : Nat := 32768) :
+    Array LZ77Token :=
+  if data.size < 3 then
+    trailing data 0 #[]
+  else
+    let hashSize := 65536
+    mainLoop data windowSize hashSize
+      (.replicate hashSize 0) (.replicate hashSize false) 0 #[]
+where
+  hash3 (data : ByteArray) (pos : Nat) (hashSize : Nat)
+      (h : pos + 2 < data.size) : Nat :=
+    let a := (data[pos]'(by omega)).toNat
+    let b := (data[pos + 1]'(by omega)).toNat
+    let c := (data[pos + 2]'(by omega)).toNat
+    ((a ^^^ (b <<< 5) ^^^ (c <<< 10)) % hashSize)
+  countMatch (data : ByteArray) (p1 p2 maxLen : Nat)
+      (h1 : p1 + maxLen ≤ data.size) (h2 : p2 + maxLen ≤ data.size) : Nat :=
+    go data p1 p2 0 maxLen h1 h2
+  go (data : ByteArray) (p1 p2 i maxLen : Nat)
+      (h1 : p1 + maxLen ≤ data.size) (h2 : p2 + maxLen ≤ data.size) : Nat :=
+    if hi : i < maxLen then
+      if (data[p1 + i]'(by omega)) == (data[p2 + i]'(by omega)) then
+        go data p1 p2 (i + 1) maxLen h1 h2
+      else i
+    else i
+  termination_by maxLen - i
+  trailing (data : ByteArray) (pos : Nat) (acc : Array LZ77Token) :
+      Array LZ77Token :=
+    if h : pos < data.size then
+      trailing data (pos + 1) (acc.push (.literal data[pos]))
+    else acc
+  termination_by data.size - pos
+  updateHashes (data : ByteArray) (hashSize : Nat)
+      (hashTable : Array Nat) (hashValid : Array Bool)
+      (pos j matchLen : Nat) : Array Nat × Array Bool :=
+    if j < matchLen then
+      if h : pos + j + 2 < data.size then
+        let hsh := hash3 data (pos + j) hashSize h
+        updateHashes data hashSize (hashTable.set! hsh (pos + j))
+          (hashValid.set! hsh true) pos (j + 1) matchLen
+      else
+        updateHashes data hashSize hashTable hashValid pos (j + 1) matchLen
+    else
+      (hashTable, hashValid)
+  termination_by matchLen - j
+  mainLoop (data : ByteArray) (windowSize hashSize : Nat)
+      (hashTable : Array Nat) (hashValid : Array Bool) (pos : Nat)
+      (acc : Array LZ77Token) :
+      Array LZ77Token :=
+    if hlt : pos + 2 < data.size then
+      let hsh := hash3 data pos hashSize hlt
+      if hht : hsh < hashTable.size then
+        if hhv : hsh < hashValid.size then
+          let matchPos := hashTable[hsh]
+          let isValid := hashValid[hsh]
+          let hashTable := hashTable.set! hsh pos
+          let hashValid := hashValid.set! hsh true
+          if hcond : isValid ∧ matchPos < pos ∧ pos - matchPos ≤ windowSize then
+            have hmp : matchPos < pos := hcond.2.1
+            let maxLen := min 258 (data.size - pos)
+            have hmaxLenP : pos + maxLen ≤ data.size := by omega
+            have hmaxLenM : matchPos + maxLen ≤ data.size := by omega
+            let matchLen := countMatch data matchPos pos maxLen hmaxLenM hmaxLenP
+            if hge : matchLen ≥ 3 then
+              if hle : pos + matchLen ≤ data.size then
+                have : data.size - (pos + matchLen) < data.size - pos := by omega
+                let (hashTable, hashValid) :=
+                  updateHashes data hashSize hashTable hashValid pos 1 matchLen
+                mainLoop data windowSize hashSize hashTable hashValid
+                  (pos + matchLen)
+                  (acc.push (.reference matchLen (pos - matchPos)))
+              else
+                mainLoop data windowSize hashSize hashTable hashValid (pos + 1)
+                  (acc.push (.literal (data[pos]'(by omega))))
+            else
+              mainLoop data windowSize hashSize hashTable hashValid (pos + 1)
+                (acc.push (.literal (data[pos]'(by omega))))
+          else
+            mainLoop data windowSize hashSize hashTable hashValid (pos + 1)
+              (acc.push (.literal (data[pos]'(by omega))))
+        else
+          mainLoop data windowSize hashSize hashTable hashValid (pos + 1)
+            (acc.push (.literal (data[pos]'(by omega))))
+      else
+        mainLoop data windowSize hashSize hashTable hashValid (pos + 1)
+          (acc.push (.literal (data[pos]'(by omega))))
+    else
+      trailing data pos acc
+  termination_by data.size - pos
+  decreasing_by all_goals omega
+
+/-- Emit LZ77 tokens as fixed Huffman codes into a BitWriter. -/
+def emitTokens (bw : BitWriter) (tokens : Array LZ77Token) (i : Nat) : BitWriter :=
+  if h : i < tokens.size then
+    match tokens[i] with
+    | .literal b =>
+      have : b.toNat < fixedLitCodes.size := by
+        have := UInt8.toNat_lt b; rw [Deflate.fixedLitCodes_size]; omega
+      let (code, len) := fixedLitCodes[b.toNat]
+      emitTokens (bw.writeHuffCode code len) tokens (i + 1)
+    | .reference length distance =>
+      match findLengthCode length with
+      | some (idx, extraCount, extraVal) =>
+        if hlit : idx + 257 < fixedLitCodes.size then
+          let (code, len) := fixedLitCodes[idx + 257]
+          let bw := bw.writeHuffCode code len
+          let bw := bw.writeBits extraCount extraVal
+          match findDistCode distance with
+          | some (dIdx, dExtraCount, dExtraVal) =>
+            if hdist : dIdx < fixedDistCodes.size then
+              let (dCode, dLen) := fixedDistCodes[dIdx]
+              let bw := bw.writeHuffCode dCode dLen
+              emitTokens (bw.writeBits dExtraCount dExtraVal) tokens (i + 1)
+            else emitTokens bw tokens (i + 1)
+          | none => emitTokens bw tokens (i + 1)
+        else emitTokens bw tokens (i + 1)
+      | none => emitTokens bw tokens (i + 1)
+  else bw
+termination_by tokens.size - i
+
+/-- Write a fixed Huffman DEFLATE block from LZ77 tokens. -/
+def deflateFixedBlock (data : ByteArray) (tokens : Array LZ77Token) : ByteArray :=
+  let bw := BitWriter.empty
+  let bw := bw.writeBits 1 1  -- BFINAL
+  let bw := bw.writeBits 2 1  -- BTYPE = 01
+  have h256 : 256 < fixedLitCodes.size := by rw [Deflate.fixedLitCodes_size]; omega
+  if data.size == 0 then
+    let (code, len) := fixedLitCodes[256]
+    let bw := bw.writeHuffCode code len
+    bw.flush
+  else
+    let bw := emitTokens bw tokens 0
+    let (code, len) := fixedLitCodes[256]
+    let bw := bw.writeHuffCode code len
+    bw.flush
+
+/-- Compress data using fixed Huffman codes and greedy LZ77 (Level 1).
+    Produces a single DEFLATE block with BFINAL=1, BTYPE=01. -/
+def deflateFixed (data : ByteArray) : ByteArray :=
+  Deflate.deflateFixedBlock data (lz77Greedy data)
+
+/-- Compress data using fixed Huffman codes and iterative greedy LZ77.
+    Equivalent to `deflateFixed` but does not overflow the stack on large inputs. -/
+def deflateFixedIter (data : ByteArray) : ByteArray :=
+  deflateFixedBlock data (lz77GreedyIter data)
+
+/-- Use independent 256 KiB blocks so compressing a large executable does not
+retain its entire sequence of LZ77 tokens in memory. -/
+def deflateChunked (data : ByteArray) : ByteArray := Id.run do
+  let blockSize := 256 * 1024
+  if data.size ≤ blockSize then return deflateFixedIter data
+  let mut writer := BitWriter.empty
+  for block in [:(data.size + blockSize - 1) / blockSize] do
+    let stop := (block + 1) * blockSize
+    let chunk := data.extract (block * blockSize) stop
+    writer := (writer.writeBits 1 (if stop ≥ data.size then 1 else 0)).writeBits 2 1
+    writer := emitTokens writer (lz77GreedyIter chunk) 0
+    let (code, len) := fixedLitCodes[256]'(by rw [Deflate.fixedLitCodes_size]; decide)
+    writer := writer.writeHuffCode code len
+  return writer.flush
+
+/-- Simple hash-based lazy LZ77 matcher.
+    Like `lz77Greedy`, but checks if position pos+1 has a longer match
+    before committing. If so, emits a literal for pos and the longer
+    match at pos+1. -/
+def lz77Lazy (data : ByteArray) (windowSize : Nat := 32768) :
+    Array LZ77Token :=
+  if data.size < 3 then
+    (trailing data 0).toArray
+  else
+    let hashSize := 65536
+    (mainLoop data windowSize hashSize
+      (.replicate hashSize 0) (.replicate hashSize false) 0).toArray
+where
+  hash3 (data : ByteArray) (pos : Nat) (hashSize : Nat)
+      (h : pos + 2 < data.size) : Nat :=
+    let a := (data[pos]'(by omega)).toNat
+    let b := (data[pos + 1]'(by omega)).toNat
+    let c := (data[pos + 2]'(by omega)).toNat
+    ((a ^^^ (b <<< 5) ^^^ (c <<< 10)) % hashSize)
+  countMatch (data : ByteArray) (p1 p2 maxLen : Nat)
+      (h1 : p1 + maxLen ≤ data.size) (h2 : p2 + maxLen ≤ data.size) : Nat :=
+    go data p1 p2 0 maxLen h1 h2
+  go (data : ByteArray) (p1 p2 i maxLen : Nat)
+      (h1 : p1 + maxLen ≤ data.size) (h2 : p2 + maxLen ≤ data.size) : Nat :=
+    if hi : i < maxLen then
+      if (data[p1 + i]'(by omega)) == (data[p2 + i]'(by omega)) then
+        go data p1 p2 (i + 1) maxLen h1 h2
+      else i
+    else i
+  termination_by maxLen - i
+  trailing (data : ByteArray) (pos : Nat) : List LZ77Token :=
+    if h : pos < data.size then
+      .literal (data[pos]'h) :: trailing data (pos + 1)
+    else []
+  termination_by data.size - pos
+  updateHashes (data : ByteArray) (hashSize : Nat)
+      (hashTable : Array Nat) (hashValid : Array Bool)
+      (pos j matchLen : Nat) : Array Nat × Array Bool :=
+    if j < matchLen then
+      if h : pos + j + 2 < data.size then
+        let hsh := hash3 data (pos + j) hashSize h
+        updateHashes data hashSize (hashTable.set! hsh (pos + j))
+          (hashValid.set! hsh true) pos (j + 1) matchLen
+      else
+        updateHashes data hashSize hashTable hashValid pos (j + 1) matchLen
+    else
+      (hashTable, hashValid)
+  termination_by matchLen - j
+  mainLoop (data : ByteArray) (windowSize hashSize : Nat)
+      (hashTable : Array Nat) (hashValid : Array Bool) (pos : Nat) :
+      List LZ77Token :=
+    if hlt : pos + 2 < data.size then
+      let h := hash3 data pos hashSize hlt
+      if hht : h < hashTable.size then
+        if hhv : h < hashValid.size then
+          let matchPos := hashTable[h]
+          let isValid := hashValid[h]
+          let hashTable := hashTable.set! h pos
+          let hashValid := hashValid.set! h true
+          if hcond : isValid ∧ matchPos < pos ∧ pos - matchPos ≤ windowSize then
+            have hmp : matchPos < pos := hcond.2.1
+            let maxLen := min 258 (data.size - pos)
+            have hmaxLenP : pos + maxLen ≤ data.size := by omega
+            have hmaxLenM : matchPos + maxLen ≤ data.size := by omega
+            let matchLen := countMatch data matchPos pos maxLen hmaxLenM hmaxLenP
+            if hge : matchLen ≥ 3 then
+              if hle : pos + matchLen ≤ data.size then
+                -- Lazy: check pos + 1 for a longer match
+                if h3lt : pos + 3 < data.size then
+                  let h2 := hash3 data (pos + 1) hashSize (by omega)
+                  if hht2 : h2 < hashTable.size then
+                    if hhv2 : h2 < hashValid.size then
+                      let matchPos2 := hashTable[h2]
+                      let isValid2 := hashValid[h2]
+                      if hcond2 :
+                          isValid2 ∧ matchPos2 < pos + 1 ∧ pos + 1 - matchPos2 ≤ windowSize then
+                        have hmp2 : matchPos2 < pos + 1 := hcond2.2.1
+                        let maxLen2 := min 258 (data.size - (pos + 1))
+                        have hmaxLen2P : (pos + 1) + maxLen2 ≤ data.size := by omega
+                        have hmaxLen2M : matchPos2 + maxLen2 ≤ data.size := by omega
+                        let matchLen2 :=
+                          countMatch data matchPos2 (pos + 1) maxLen2 hmaxLen2M hmaxLen2P
+                        if matchLen2 > matchLen then
+                          if hle2 : pos + 1 + matchLen2 ≤ data.size then
+                            -- Better match at pos+1: emit literal + reference
+                            have : data.size - (pos + 1 + matchLen2) < data.size - pos := by omega
+                            let (ht, hv) :=
+                              updateHashes data hashSize hashTable hashValid pos 1 matchLen2
+                            .literal (data[pos]'(by omega)) ::
+                              .reference matchLen2 (pos + 1 - matchPos2) ::
+                              mainLoop data windowSize hashSize ht hv (pos + 1 + matchLen2)
+                          else
+                            -- matchLen2 exceeds data: fall back to match at pos
+                            have : data.size - (pos + matchLen) < data.size - pos := by omega
+                            let (ht, hv) :=
+                              updateHashes data hashSize hashTable hashValid pos 1 matchLen
+                            .reference matchLen (pos - matchPos) ::
+                              mainLoop data windowSize hashSize ht hv (pos + matchLen)
+                        else
+                          -- Keep match at pos (no better match at pos+1)
+                          have : data.size - (pos + matchLen) < data.size - pos := by omega
+                          let (ht, hv) :=
+                            updateHashes data hashSize hashTable hashValid pos 1 matchLen
+                          .reference matchLen (pos - matchPos) ::
+                            mainLoop data windowSize hashSize ht hv (pos + matchLen)
+                      else
+                        -- No valid match at pos+1: keep match at pos
+                        have : data.size - (pos + matchLen) < data.size - pos := by omega
+                        let (ht, hv) :=
+                          updateHashes data hashSize hashTable hashValid pos 1 matchLen
+                        .reference matchLen (pos - matchPos) ::
+                          mainLoop data windowSize hashSize ht hv (pos + matchLen)
+                    else
+                      -- h2 out of range for hashValid (dead, preserves the
+                      -- `hashValid[h2]! = false` fallthrough): keep match at pos
+                      have : data.size - (pos + matchLen) < data.size - pos := by omega
+                      let (ht, hv) :=
+                        updateHashes data hashSize hashTable hashValid pos 1 matchLen
+                      .reference matchLen (pos - matchPos) ::
+                        mainLoop data windowSize hashSize ht hv (pos + matchLen)
+                  else
+                    -- h2 out of range for hashTable (dead, preserves the
+                    -- `hashTable[h2]! = 0` + `hashValid[h2]! = false` fallthrough):
+                    -- keep match at pos
+                    have : data.size - (pos + matchLen) < data.size - pos := by omega
+                    let (ht, hv) :=
+                      updateHashes data hashSize hashTable hashValid pos 1 matchLen
+                    .reference matchLen (pos - matchPos) ::
+                      mainLoop data windowSize hashSize ht hv (pos + matchLen)
+                else
+                  -- Near end of data: keep match at pos
+                  have : data.size - (pos + matchLen) < data.size - pos := by omega
+                  .reference matchLen (pos - matchPos) ::
+                    mainLoop data windowSize hashSize hashTable hashValid (pos + matchLen)
+              else
+                .literal (data[pos]'(by omega)) ::
+                  mainLoop data windowSize hashSize hashTable hashValid (pos + 1)
+            else
+              .literal (data[pos]'(by omega)) ::
+                mainLoop data windowSize hashSize hashTable hashValid (pos + 1)
+          else
+            .literal (data[pos]'(by omega)) ::
+              mainLoop data windowSize hashSize hashTable hashValid (pos + 1)
+        else
+          .literal (data[pos]'(by omega)) ::
+            mainLoop data windowSize hashSize hashTable hashValid (pos + 1)
+      else
+        .literal (data[pos]'(by omega)) ::
+          mainLoop data windowSize hashSize hashTable hashValid (pos + 1)
+    else
+      trailing data pos
+  termination_by data.size - pos
+  decreasing_by all_goals omega
+
+/-- Iterative (tail-recursive, Array-accumulating) version of `lz77Lazy`.
+    Same output, but does not overflow the stack on large inputs because
+    `mainLoop` and `trailing` accumulate into an `Array` parameter instead
+    of building a `List` via cons.  The existing `lz77Lazy` is preserved
+    unchanged for proofs.
+
+    Reuses `lz77Lazy.hash3`, `lz77Lazy.countMatch`, and `lz77Lazy.updateHashes`
+    so that the equivalence proof only needs to handle `mainLoop` and `trailing`. -/
+def lz77LazyIter (data : ByteArray) (windowSize : Nat := 32768) :
+    Array LZ77Token :=
+  if data.size < 3 then
+    trailing data 0 #[]
+  else
+    let hashSize := 65536
+    mainLoop data windowSize hashSize
+      (.replicate hashSize 0) (.replicate hashSize false) 0 #[]
+where
+  trailing (data : ByteArray) (pos : Nat) (acc : Array LZ77Token) :
+      Array LZ77Token :=
+    if h : pos < data.size then
+      trailing data (pos + 1) (acc.push (.literal (data[pos]'h)))
+    else acc
+  termination_by data.size - pos
+  mainLoop (data : ByteArray) (windowSize hashSize : Nat)
+      (hashTable : Array Nat) (hashValid : Array Bool) (pos : Nat)
+      (acc : Array LZ77Token) :
+      Array LZ77Token :=
+    if hlt : pos + 2 < data.size then
+      let hsh := lz77Lazy.hash3 data pos hashSize hlt
+      if hht : hsh < hashTable.size then
+        if hhv : hsh < hashValid.size then
+          let matchPos := hashTable[hsh]
+          let isValid := hashValid[hsh]
+          let hashTable := hashTable.set! hsh pos
+          let hashValid := hashValid.set! hsh true
+          if hcond : isValid ∧ matchPos < pos ∧ pos - matchPos ≤ windowSize then
+            have hmp : matchPos < pos := hcond.2.1
+            let maxLen := min 258 (data.size - pos)
+            have hmaxLenP : pos + maxLen ≤ data.size := by omega
+            have hmaxLenM : matchPos + maxLen ≤ data.size := by omega
+            let matchLen := lz77Lazy.countMatch data matchPos pos maxLen hmaxLenM hmaxLenP
+            if hge : matchLen ≥ 3 then
+              if hle : pos + matchLen ≤ data.size then
+                -- Lazy: check pos + 1 for a longer match
+                if h3lt : pos + 3 < data.size then
+                  let h2 := lz77Lazy.hash3 data (pos + 1) hashSize (by omega)
+                  if hht2 : h2 < hashTable.size then
+                    if hhv2 : h2 < hashValid.size then
+                      let matchPos2 := hashTable[h2]
+                      let isValid2 := hashValid[h2]
+                      if hcond2 :
+                          isValid2 ∧ matchPos2 < pos + 1 ∧ pos + 1 - matchPos2 ≤ windowSize then
+                        have hmp2 : matchPos2 < pos + 1 := hcond2.2.1
+                        let maxLen2 := min 258 (data.size - (pos + 1))
+                        have hmaxLen2P : (pos + 1) + maxLen2 ≤ data.size := by omega
+                        have hmaxLen2M : matchPos2 + maxLen2 ≤ data.size := by omega
+                        let matchLen2 :=
+                          lz77Lazy.countMatch data matchPos2 (pos + 1) maxLen2 hmaxLen2M hmaxLen2P
+                        if matchLen2 > matchLen then
+                          if hle2 : pos + 1 + matchLen2 ≤ data.size then
+                            -- Better match at pos+1: emit literal + reference
+                            have : data.size - (pos + 1 + matchLen2) < data.size - pos := by omega
+                            let (ht, hv) := lz77Lazy.updateHashes data hashSize hashTable hashValid pos 1 matchLen2
+                            mainLoop data windowSize hashSize ht hv (pos + 1 + matchLen2)
+                              (acc.push (.literal (data[pos]'(by omega))) |>.push (.reference matchLen2 (pos + 1 - matchPos2)))
+                          else
+                            -- matchLen2 exceeds data: fall back to match at pos
+                            have : data.size - (pos + matchLen) < data.size - pos := by omega
+                            let (ht, hv) := lz77Lazy.updateHashes data hashSize hashTable hashValid pos 1 matchLen
+                            mainLoop data windowSize hashSize ht hv (pos + matchLen)
+                              (acc.push (.reference matchLen (pos - matchPos)))
+                        else
+                          -- Keep match at pos (no better match at pos+1)
+                          have : data.size - (pos + matchLen) < data.size - pos := by omega
+                          let (ht, hv) := lz77Lazy.updateHashes data hashSize hashTable hashValid pos 1 matchLen
+                          mainLoop data windowSize hashSize ht hv (pos + matchLen)
+                            (acc.push (.reference matchLen (pos - matchPos)))
+                      else
+                        -- No valid match at pos+1: keep match at pos
+                        have : data.size - (pos + matchLen) < data.size - pos := by omega
+                        let (ht, hv) := lz77Lazy.updateHashes data hashSize hashTable hashValid pos 1 matchLen
+                        mainLoop data windowSize hashSize ht hv (pos + matchLen)
+                          (acc.push (.reference matchLen (pos - matchPos)))
+                    else
+                      -- hashValid guard failed at h2: keep match at pos
+                      have : data.size - (pos + matchLen) < data.size - pos := by omega
+                      mainLoop data windowSize hashSize hashTable hashValid (pos + matchLen)
+                        (acc.push (.reference matchLen (pos - matchPos)))
+                  else
+                    -- hashTable guard failed at h2: keep match at pos
+                    have : data.size - (pos + matchLen) < data.size - pos := by omega
+                    mainLoop data windowSize hashSize hashTable hashValid (pos + matchLen)
+                      (acc.push (.reference matchLen (pos - matchPos)))
+                else
+                  -- Near end of data: keep match at pos
+                  have : data.size - (pos + matchLen) < data.size - pos := by omega
+                  mainLoop data windowSize hashSize hashTable hashValid (pos + matchLen)
+                    (acc.push (.reference matchLen (pos - matchPos)))
+              else
+                mainLoop data windowSize hashSize hashTable hashValid (pos + 1)
+                  (acc.push (.literal (data[pos]'(by omega))))
+            else
+              mainLoop data windowSize hashSize hashTable hashValid (pos + 1)
+                (acc.push (.literal (data[pos]'(by omega))))
+          else
+            mainLoop data windowSize hashSize hashTable hashValid (pos + 1)
+              (acc.push (.literal (data[pos]'(by omega))))
+        else
+          mainLoop data windowSize hashSize hashTable hashValid (pos + 1)
+            (acc.push (.literal (data[pos]'(by omega))))
+      else
+        mainLoop data windowSize hashSize hashTable hashValid (pos + 1)
+          (acc.push (.literal (data[pos]'(by omega))))
+    else
+      trailing data pos acc
+  termination_by data.size - pos
+  decreasing_by all_goals omega
+
+/-- Compress data using fixed Huffman codes and lazy LZ77 (Level 2).
+    Produces a single DEFLATE block with BFINAL=1, BTYPE=01. -/
+def deflateLazy (data : ByteArray) : ByteArray :=
+  Deflate.deflateFixedBlock data (lz77Lazy data)
+
+/-- Compress data using fixed Huffman codes and iterative lazy LZ77.
+    Equivalent to `deflateLazy` but does not overflow the stack on large inputs. -/
+def deflateLazyIter (data : ByteArray) : ByteArray :=
+  deflateFixedBlock data (lz77LazyIter data)
+
+end Zip.Native.Deflate

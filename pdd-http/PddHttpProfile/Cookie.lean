@@ -2,6 +2,20 @@ import Std.Http
 
 namespace PddHttpProfile
 
+/-- Preserve validated output verbatim, including credential carriers. Fall
+back to the standard HTTP parser for values needing whitespace normalization. -/
+def responseHeaderValue? (value : String) : Option Std.Http.Header.Value :=
+  if valid : Std.Http.Header.IsValidHeaderValue value then
+    some ⟨value, valid⟩
+  else
+    Std.Http.Header.Value.ofString? value
+
+theorem responseHeaderValue?_of_valid {value : String}
+    (valid : Std.Http.Header.IsValidHeaderValue value) :
+    responseHeaderValue? value = some ⟨value, valid⟩ := by
+  unfold responseHeaderValue?
+  rw [dif_pos valid]
+
 namespace Cookie
 
 def cookieHeaderName : Std.Http.Header.Name :=
@@ -42,7 +56,7 @@ def splitNameValue (source : String) : Option (String × String) :=
         some (name, value)
 
 def isCookieName (name : String) : Bool :=
-  !name.isEmpty && (Std.Http.Header.Name.ofString? name).isSome
+  decide (Std.Http.Header.IsValidHeaderName name)
 
 def isCookieOctet (char : Char) : Bool :=
   let code := char.toNat
@@ -121,7 +135,7 @@ def renderSetCookie
 def setCookieHeader (name value : String) (options : SetCookieOptions := {}) :
     Except String (Std.Http.Header.Name × Std.Http.Header.Value) := do
   let rendered ← renderSetCookie name value options
-  match Std.Http.Header.Value.ofString? rendered with
+  match responseHeaderValue? rendered with
   | some headerValue => pure (setCookieHeaderName, headerValue)
   | none => throw "rendered Set-Cookie value is not a valid HTTP header value"
 

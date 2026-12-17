@@ -1,7 +1,8 @@
 import PddPersistSQLite.AST
 import PddPersistSQLite.Format
+import PddPersistSQLite.Contracts
 import PddPersistSQLite.Project
-import PddPersistSQLite.RelationalService
+import PddPersistSQLite.ReleaseV1
 import PddPersistSQLite.Runtime
 import PddPersistSQLite.Service
 import PddPersistSQLite.ServiceSemantics

@@ -107,6 +107,15 @@ def optionalQueryAs
       some <$> ((Lean.fromJson? json).mapError fun message =>
         s!"invalid query parameter `{name}`: {message}")
 
+/-- A missing optional parameter uses its reviewed default; malformed input never does. -/
+def defaultedQueryAs
+    [Lean.FromJson α]
+    (query : Std.Http.URI.Query)
+    (name : String)
+    (stringEncoded : Bool)
+    (defaultValue : α) : Except String α := do
+  pure ((← optionalQueryAs query name stringEncoded).getD defaultValue)
+
 def requiredPathAs
     [Lean.FromJson α]
     (source : String)
@@ -132,11 +141,17 @@ def readBodyString
   catch error =>
     pure (.error error.toString)
 
+def namedHeader (name : Std.Http.Header.Name) (value : String) :
+    Except String (Std.Http.Header.Name × Std.Http.Header.Value) :=
+  match responseHeaderValue? value with
+  | some parsed => .ok (name, parsed)
+  | none => .error s!"invalid value for HTTP header '{name}'"
+
 def header
     (name value : String) :
     Except String (Std.Http.Header.Name × Std.Http.Header.Value) := do
   match Std.Http.Header.Name.ofString? name,
-      Std.Http.Header.Value.ofString? value with
+      responseHeaderValue? value with
   | some headerName, some headerValue => pure (headerName, headerValue)
   | none, _ => throw s!"invalid HTTP header name `{name}`"
   | _, none => throw s!"invalid value for HTTP header `{name}`"
@@ -154,6 +169,25 @@ structure ResponsePlan where
   status : Std.Http.Status
   headers : List (Std.Http.Header.Name × Std.Http.Header.Value) := []
   body : Option ResponseBody := none
+
+def ResponsePlan.checked (status : Std.Http.Status)
+    (headers : Except String (List (Std.Http.Header.Name × Std.Http.Header.Value)))
+    (body : Except String (Option ResponseBody)) (required : Bool) : Except String ResponsePlan := do
+  let headers ← headers
+  let entity ← body
+  if required && entity.isNone then throw "runtime response is missing an OpenAPI-required body"
+  pure { status, headers, body := entity }
+
+theorem ResponsePlan.checked_fields
+    {status headers body required} {plan : ResponsePlan}
+    (h : checked status headers body required = .ok plan) :
+    plan.status = status ∧ body = .ok plan.body := by
+  cases headers <;> cases body <;> simp only [checked, Bind.bind, Except.bind] at h
+  all_goals try contradiction
+  split at h
+  · contradiction
+  · cases h
+    exact ⟨rfl, rfl⟩
 
 def errorResponsePlan
     (status : Std.Http.Status)
@@ -175,56 +209,48 @@ private def replaceContentType
       header.fst != Std.Http.Header.Name.contentType) ++
     [(Std.Http.Header.Name.contentType, value)]
 
-def responseJsonWithHeaders
-    (status : Std.Http.Status)
-    (payload : Lean.Json)
-    (headers : List (Std.Http.Header.Name × Std.Http.Header.Value))
-    : Std.Async.ContextAsync (Std.Http.Response Std.Http.Body.Any) := do
-  let response ←
-    headers.foldl
-      (fun builder header => builder.header header.fst header.snd)
-      (Std.Http.Response.withStatus status)
-      |>.json (render payload)
-  pure (response : Std.Http.Response Std.Http.Body.Any)
+def ResponseBody.toBytes : ResponseBody → ByteArray
+  | .json body => (render body).toUTF8
+  | .text _ body => body.toUTF8
+  | .bytes _ body => body
 
-def responseEmptyWithHeaders
-    (status : Std.Http.Status)
-    (headers : List (Std.Http.Header.Name × Std.Http.Header.Value))
-    : Std.Async.ContextAsync (Std.Http.Response Std.Http.Body.Any) := do
-  let response ←
-    headers.foldl
-      (fun builder header => builder.header header.fst header.snd)
-      (Std.Http.Response.withStatus status)
-      |>.fromBytes ByteArray.empty
-  pure (response : Std.Http.Response Std.Http.Body.Any)
+private def ResponsePlan.httpHeaders (plan : ResponsePlan) : Except String Std.Http.Headers := do
+  match plan.body with
+  | none => pure (Std.Http.Headers.ofList plan.headers)
+  | some (.json _) =>
+      pure ((Std.Http.Headers.ofList plan.headers).insert .contentType (.ofString! "application/json"))
+  | some (.text mediaType _) | some (.bytes mediaType _) =>
+      pure (Std.Http.Headers.ofList (← replaceContentType mediaType plan.headers))
 
-def responseBytesWithHeaders
-    (status : Std.Http.Status)
-    (mediaType : String)
-    (payload : ByteArray)
-    (headers : List (Std.Http.Header.Name × Std.Http.Header.Value))
-    : Std.Async.ContextAsync (Std.Http.Response Std.Http.Body.Any) := do
-  match replaceContentType mediaType headers with
-  | .error _ =>
-      responseEmptyWithHeaders Std.Http.Status.internalServerError []
-  | .ok headers =>
-      let response ←
-        headers.foldl
-          (fun builder header => builder.header header.fst header.snd)
-          (Std.Http.Response.withStatus status)
-          |>.fromBytes payload
-      pure (response : Std.Http.Response Std.Http.Body.Any)
+/-- The status, headers and serialized bytes submitted to the HTTP transport. -/
+def ResponsePlan.toHttpResponse (plan : ResponsePlan) : Except String (Std.Http.Response ByteArray) := do
+  let headers ← plan.httpHeaders
+  pure { line := { status := plan.status, headers }, body := (plan.body.map ResponseBody.toBytes).getD .empty }
+
+theorem ResponsePlan.toHttpResponse_status {plan : ResponsePlan} {r : Std.Http.Response ByteArray}
+    (h : plan.toHttpResponse = .ok r) : r.line.status = plan.status := by
+  cases e : plan.httpHeaders with
+  | error msg => simp [toHttpResponse, e, Bind.bind, Except.bind] at h
+  | ok parts =>
+    simp [toHttpResponse, e, Bind.bind, Except.bind, Pure.pure, Except.pure] at h
+    subst r
+    rfl
+
+theorem ResponsePlan.toHttpResponse_body {plan : ResponsePlan} {r : Std.Http.Response ByteArray}
+    (h : plan.toHttpResponse = .ok r) : r.body = (plan.body.map ResponseBody.toBytes).getD .empty := by
+  cases e : plan.httpHeaders with
+  | error msg => simp [toHttpResponse, e, Bind.bind, Except.bind] at h
+  | ok headers =>
+    simp [toHttpResponse, e, Bind.bind, Except.bind, Pure.pure, Except.pure] at h
+    subst r
+    rfl
 
 def ResponsePlan.materialize
     (plan : ResponsePlan) :
     Std.Async.ContextAsync (Std.Http.Response Std.Http.Body.Any) := do
-  match plan.body with
-  | none => responseEmptyWithHeaders plan.status plan.headers
-  | some (.json body) => responseJsonWithHeaders plan.status body plan.headers
-  | some (.text mediaType body) =>
-      responseBytesWithHeaders plan.status mediaType body.toUTF8 plan.headers
-  | some (.bytes mediaType body) =>
-      responseBytesWithHeaders plan.status mediaType body plan.headers
+  let buffered := plan.toHttpResponse.toOption.getD
+    { line := { status := .internalServerError }, body := ByteArray.empty }
+  pure { line := buffered.line, body := (← Std.Http.Body.Full.ofByteArray buffered.body) }
 
 end Json
 
@@ -238,6 +264,13 @@ structure ResponseEnvelope (Response : Type) where
   response : Response
   credentialCookieValue : Option String := none
   headers : List (Std.Http.Header.Name × Std.Http.Header.Value) := []
+  credentialHeaderValue : Option String := none
+
+private def singleCredentialValue (values : List String) (kind : String) : Except String (Option String) :=
+  match values with
+  | [] => pure none
+  | [value] => pure (some value)
+  | _ => throw ("application result released more than one credential " ++ kind ++ " value")
 
 def ResponseEnvelope.ofApplicationResult
     (encode : DomainResponse -> HttpResponse)
@@ -245,25 +278,30 @@ def ResponseEnvelope.ofApplicationResult
     (headers : Release ->
       Except String
         (List (Std.Http.Header.Name × Std.Http.Header.Value)))
-    (result : PddCore.ApplicationResult DomainResponse Release) :
+    (result : PddCore.ApplicationResult DomainResponse Release)
+    (credentialHeaderValue : Release -> Option String := fun _ => none) :
     Except String (ResponseEnvelope HttpResponse) := do
   let renderedHeaders ← result.releases.foldlM
     (fun accumulated release => do
       pure (accumulated ++ (← headers release)))
     []
-  let cookieValues :=
-    result.releases.filterMap credentialCookieValue
-  let cookieValue ←
-    match cookieValues with
-    | [] => pure none
-    | [value] => pure (some value)
-    | _ =>
-        throw
-          "application result released more than one credential cookie value"
   pure
     { response := encode result.response
-      credentialCookieValue := cookieValue
+      credentialCookieValue := ← singleCredentialValue (result.releases.filterMap credentialCookieValue) "cookie"
+      credentialHeaderValue := ← singleCredentialValue (result.releases.filterMap credentialHeaderValue) "header"
       headers := renderedHeaders }
+
+theorem ResponseEnvelope.ofApplicationResult_response
+    {encode : DomainResponse → HttpResponse} {cookie key : Release → Option String}
+    {headers : Release → Except String (List (Std.Http.Header.Name × Std.Http.Header.Value))}
+    {result : PddCore.ApplicationResult DomainResponse Release}
+    {envelope : ResponseEnvelope HttpResponse}
+    (h : ofApplicationResult encode cookie headers result key = .ok envelope) :
+    envelope.response = encode result.response := by
+  simp only [ofApplicationResult, Bind.bind, Except.bind, Pure.pure, Except.pure] at h
+  repeat' split at h
+  all_goals cases h
+  rfl
 
 def effectProgramHandler
     (handler : PddCore.FallibleEffectHandler Effect Failure)
@@ -323,6 +361,32 @@ structure RequestBoundary
       Std.Http.Status.internalServerError "internal server error"
   maximumBodySize : Option UInt64 := some 1048576
 
+/-- Pure first stage of the real handler, after buffering and before effects.
+The left branch is a complete rejection plan. No application action runs. -/
+def classifyRequest
+    (decode : Std.Http.Request String → Except String (Operation × Request))
+    (badRequest : String → Json.ResponsePlan)
+    (raw : Std.Http.Request String) : Except Json.ResponsePlan (Operation × Request) :=
+  match decode raw with
+  | .error message => .error (badRequest message)
+  | .ok invocation => .ok invocation
+
+/-- A malformed raw request is rejected with an encodable 400 response. -/
+def RejectsBadRequest
+    (decode : Std.Http.Request String → Except String (Operation × Request))
+    (raw : Std.Http.Request String) : Prop :=
+  ∃ plan reply,
+    classifyRequest decode (Json.errorResponsePlan .badRequest) raw = .error plan ∧
+    plan.toHttpResponse = .ok reply ∧ reply.line.status = .badRequest
+
+theorem rejectsBadRequest_of_error
+    {decode : Std.Http.Request String → Except String (Operation × Request)}
+    {raw : Std.Http.Request String} {message : String}
+    (failed : decode raw = .error message) : RejectsBadRequest decode raw := by
+  unfold RejectsBadRequest classifyRequest
+  rw [failed]
+  exact ⟨_, _, rfl, rfl, rfl⟩
+
 private def materializeOrInternal
     (runtime : RequestRuntime Operation Request Failure Result)
     (boundary : RequestBoundary Operation Request Failure Result)
@@ -345,9 +409,8 @@ def handleRequest
   | .ok bodyText =>
       let buffered : Std.Http.Request String :=
         { line := request.line, body := bodyText }
-      match boundary.decode buffered with
-      | .error message =>
-          (boundary.respondBadRequest message).materialize
+      match classifyRequest boundary.decode boundary.respondBadRequest buffered with
+      | .error plan => plan.materialize
       | .ok (operation, decoded) =>
           try
             match ← runtime.handle operation decoded with

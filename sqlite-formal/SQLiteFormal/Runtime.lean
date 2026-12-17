@@ -1,5 +1,5 @@
 import SQLite.LowLevel
-import SQLiteFormal.Semantics
+import SQLiteFormal.Transaction
 
 namespace SQLiteFormal
 
@@ -89,11 +89,21 @@ private def throwSqliteFormalError (error : Error) : IO α :=
 private def int64ToNat (value : Int64) : Nat :=
   value.toInt.toNat
 
+private def checkedInteger (value : Int) : Except Error Int64 :=
+  let native := Int64.ofInt value
+  if native.toInt == value then .ok native
+  else .error (.typeMismatch "integer is outside the signed 64-bit SQLite range")
+
 private def bindValue (stmt : SQLite.Stmt) (index : Nat) : Value -> IO Unit
   | .null => stmt.bindNull index.toInt32
-  | .integer value => stmt.bindInt64 index.toInt32 (Int64.ofInt value)
+  | .integer value => do
+      match checkedInteger value with
+      | .ok native => stmt.bindInt64 index.toInt32 native
+      | .error err => throwSqliteFormalError err
   | .real value => stmt.bindFloat index.toInt32 value
-  | .text value => stmt.bindText index.toInt32 value
+  | .text value => do
+      if value.contains '\x00' then throwSqliteFormalError (.typeMismatch "NUL in SQLite identifier")
+      stmt.bindText index.toInt32 value
   | .blob value => stmt.bindBlob index.toInt32 value
 
 private partial def bindValuesFrom
@@ -147,14 +157,25 @@ private def renderQualifiedColumn (column : QualifiedColumn) : String :=
   | some table => quoteIdentifier table ++ "." ++ quoteIdentifier column.column
   | none => quoteIdentifier column.column
 
+/-- leansqlite's bindText takes a C string. Use its length-aware BLOB binding
+    and recover the TEXT storage class in SQLite for embedded zero bytes. -/
+private def boundValue (value : Value) : Except Error RenderedExpr := do
+  match value with
+  | .integer n => discard <| checkedInteger n
+  | .text s =>
+      if s.contains '\x00' then
+        return { sql := "CAST(? AS TEXT)", values := [.blob s.toUTF8] }
+  | _ => pure ()
+  return { sql := "?", values := [value] }
+
 private def renderExpr
     (parameters : List ParameterBinding)
     : Expr -> Except Error RenderedExpr
-  | .value value => .ok { sql := "?", values := [value] }
+  | .value value => boundValue value
   | .column column => .ok { sql := renderQualifiedColumn column, values := [] }
   | .parameter name =>
       match lookupParameter parameters name with
-      | some value => .ok { sql := "?", values := [value] }
+      | some value => boundValue value
       | none => .error (.unsupported s!"missing parameter binding `{name}`")
   | .unary .isNull expr => do
       let rendered <- renderExpr parameters expr
@@ -185,6 +206,7 @@ private def renderExpr
 private structure RenderedStatement where
   sql : String
   values : List Value
+  unitShift : Option (TableName × ColumnName × String) := none
 
 private def renderedExprValues (rendered : List RenderedExpr) : List Value :=
   rendered.foldl (fun acc expr => acc ++ expr.values) []
@@ -206,10 +228,14 @@ private def renderSelect
     : Except Error RenderedStatement := do
   if stmt.projection.isEmpty then
     .error (.unsupported "select projection must be explicit")
-  else if !stmt.orderBy.isEmpty then
-    .error (.unsupported "ORDER BY semantics are not yet formalized")
   else
+    if let some limit := stmt.limit then discard <| checkedInteger limit
     let (whereSql, whereValues) <- renderWhere parameters stmt.whereExpr
+    let orderSql := match ← stmt.keyOrder with
+      | none => ""
+      | some (column, ascending) =>
+        " ORDER BY " ++ quoteIdentifier stmt.table ++ "." ++ quoteIdentifier column ++
+          (if ascending then " ASC" else " DESC")
     let limitSql :=
       match stmt.limit with
       | some limit => s!" LIMIT {limit}"
@@ -217,7 +243,7 @@ private def renderSelect
     .ok
       { sql :=
           "SELECT " ++ joinComma (stmt.projection.map quoteIdentifier) ++
-          " FROM " ++ quoteIdentifier stmt.table ++ whereSql ++ limitSql
+          " FROM " ++ quoteIdentifier stmt.table ++ whereSql ++ orderSql ++ limitSql
         values := whereValues }
 
 private def renderInsert
@@ -243,10 +269,25 @@ private def renderUpdate
   if stmt.assignments.isEmpty then
     .error (.unsupported "update assignments must be non-empty")
   else
+    let (whereSql, whereValues) ← renderWhere parameters stmt.whereExpr
+    -- Only an in-place unit shift on a single INTEGER column may use
+    -- arithmetic. The exact same predicate and bindings protect the write.
+    if let [(name, .binary op (.column ref) (.value (.integer 1)))] := stmt.assignments then
+      if (op == .add || op == .sub) && ref.column == name && ref.table.isNone then
+        let column := quoteIdentifier name
+        let table := quoteIdentifier stmt.table
+        let limit := if op == .add then "9223372036854775807" else "-9223372036854775808"
+        let invalid := "(typeof(" ++ column ++ ") <> 'integer' OR " ++ column ++ " = " ++ limit ++ ")"
+        let guardSql := "SELECT 1 FROM " ++ table ++ whereSql ++
+          (if stmt.whereExpr.isSome then " AND " else " WHERE ") ++ invalid ++ " LIMIT 1"
+        return {
+          sql := "UPDATE " ++ table ++ " SET " ++ column ++ " = " ++ column ++ " " ++
+            binaryOpSqlName op ++ " 1" ++ whereSql
+          values := whereValues
+          unitShift := some (stmt.table, name, guardSql) }
     let renderedAssignments <- stmt.assignments.mapM fun assignment => do
       let rendered <- renderExpr parameters assignment.snd
       pure (quoteIdentifier assignment.fst ++ " = " ++ rendered.sql, rendered.values)
-    let (whereSql, whereValues) <- renderWhere parameters stmt.whereExpr
     .ok
       { sql :=
           "UPDATE " ++ quoteIdentifier stmt.table ++ " SET " ++
@@ -264,7 +305,9 @@ private def renderDelete
 
 private def renderLiteral : Value -> Except Error String
   | .null => .ok "NULL"
-  | .integer value => .ok s!"{value}"
+  | .integer value => do
+      discard <| checkedInteger value
+      pure s!"{value}"
   | .real value => .ok s!"{value}"
   | .text value =>
       let escaped := value.toList.map fun c =>
@@ -311,6 +354,8 @@ private def renderCreateTable
 
 private def renderStatement (stmt : BoundStatement) : Except Error RenderedStatement :=
   match stmt.statement with
+  | .schemaIsEmpty =>
+      pure { sql := "SELECT NOT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name NOT GLOB 'sqlite_*')", values := [] }
   | .select select => renderSelect stmt.parameters select
   | .insert insert => renderInsert stmt.parameters insert
   | .update update => renderUpdate stmt.parameters update
@@ -364,8 +409,128 @@ private def synchronousModeValue : SynchronousMode -> Int
   | .full => 2
   | .extra => 3
 
-def «open» (filename : System.FilePath) (config : Config := {}) : IO Connection := do
+/-- Non-unique indexes are physical optimizations. Their definitions are
+    checked alongside application tables on managed connections. -/
+structure SecondaryIndex where
+  name : String
+  table : TableName
+  columns : List ColumnName
+deriving Repr
+
+structure ManagedFormat where
+  version : Nat
+  schema : Schema
+  indexes : List SecondaryIndex := []
+deriving Repr
+
+/-- A set of application layouts selected by one integer row. The marker is
+    separate from the application tables. Auxiliary tables can coexist with
+    the application but cannot occupy a name reserved by another format. -/
+structure SchemaPolicy where
+  marker : TableSchema
+  key : ColumnName
+  id : Int
+  version : ColumnName
+  formats : List ManagedFormat
+  allowEmpty : Bool := true
+deriving Repr
+
+private structure CatalogEntry where
+  kind : String
+  name : String
+  table : String
+  sql : String
+
+private def catalog (db : SQLite) : IO (List CatalogEntry) := do
+  let rows ← db.prepare
+    "SELECT type, name, tbl_name, sql FROM main.sqlite_schema WHERE name NOT GLOB 'sqlite_*'"
+  let mut entries := []
+  while ← rows.step do
+    entries := { kind := ← rows.columnText 0, name := ← rows.columnText 1,
+                 table := ← rows.columnText 2, sql := ← rows.columnText 3 } :: entries
+  return entries
+
+private def verifyTable (entries : List CatalogEntry) (table : TableSchema) : IO Unit := do
+  let some entry := entries.find? fun item => item.kind == "table" && item.name == table.name
+    | throw <| IO.userError s!"unrecognized SQLite database: missing table {table.name}"
+  let .ok expected := renderCreateTable table false
+    | throw <| IO.userError s!"invalid managed schema for {table.name}"
+  -- The writer owns the DDL. Comparing the exact CREATE text also covers
+  -- generated columns, constraints and collations hidden by table_info.
+  unless entry.sql == expected do
+    throw <| IO.userError s!"SQLite schema changed for managed table {table.name}"
+
+private def readFormat (db : SQLite) (policy : SchemaPolicy) : IO ManagedFormat := do
+  let sql := "SELECT " ++ quoteIdentifier policy.version ++ " FROM main." ++
+    quoteIdentifier policy.marker.name ++ " WHERE " ++ quoteIdentifier policy.key ++ " = ?"
+  if sql.contains '\x00' then throw <| IO.userError "invalid SQLite format marker"
+  let stmt ← db.prepare sql
+  bindValue stmt 1 (.integer policy.id)
+  unless ← stmt.step do throw <| IO.userError "missing SQLite format marker"
+  let .integer ← stmt.columnType 0 | throw <| IO.userError "invalid SQLite format marker"
+  let version := (← stmt.columnInt64 0).toInt
+  if ← stmt.step then throw <| IO.userError "ambiguous SQLite format marker"
+  let [format] := policy.formats.filter fun f => (f.version : Int) == version
+    | throw <| IO.userError s!"unsupported or ambiguous SQLite format {version}"
+  return format
+
+private def renderIndex (schema : Schema) (idx : SecondaryIndex) : IO String := do
+  let some table := schema.tables.find? fun t => t.name == idx.table
+    | throw <| IO.userError s!"unknown table in index {idx.name}"
+  unless !idx.columns.isEmpty && idx.columns.all (fun c => table.columns.any (·.name == c)) do
+    throw <| IO.userError s!"invalid columns in index {idx.name}"
+  let sql := "CREATE INDEX " ++ quoteIdentifier idx.name ++ " ON " ++
+    quoteIdentifier idx.table ++ " (" ++ joinComma (idx.columns.map quoteIdentifier) ++ ")"
+  if sql.contains '\x00' then throw <| IO.userError "NUL in SQLite index definition"
+  return sql
+
+/-- Read-only admission check. Returns the missing approved indexes, which
+    can only be created inside a successful write transaction. -/
+private def inspectSchema (db : SQLite) (policy : SchemaPolicy) : IO (List String) := do
+  let entries ← catalog db
+  if entries.isEmpty && policy.allowEmpty then return []
+  verifyTable entries policy.marker
+  let format ← readFormat db policy
+  for table in format.schema.tables do verifyTable entries table
+  let protectedNames := policy.marker.name ::
+    policy.formats.flatMap fun f => f.schema.tables.map (·.name)
+  let managed := policy.marker.name :: format.schema.tables.map (·.name)
+  let mut missing := []
+  for idx in format.indexes do
+    let ddl ← renderIndex format.schema idx
+    if let some entry := entries.find? fun e => e.name == idx.name then
+      unless entry.kind == "index" && entry.sql == ddl do
+        throw <| IO.userError s!"SQLite index definition changed for {idx.name}"
+    else
+      missing := ddl :: missing
+  for entry in entries do
+    if managed.contains entry.table then
+      unless entry.kind == "table" ||
+          (entry.kind == "index" && format.indexes.any (·.name == entry.name)) do
+        throw <| IO.userError s!"unexpected {entry.kind} {entry.name} on managed table {entry.table}"
+    else if protectedNames.any (·.toLower == entry.name.toLower) then
+      throw <| IO.userError s!"SQLite schema name reserved by another format: {entry.name}"
+    else if entry.kind == "table" then
+      let refs ← db.prepare "SELECT \"table\" FROM pragma_foreign_key_list(?)"
+      refs.bindText 1 entry.name
+      while ← refs.step do
+        let target ← refs.columnText 0
+        if protectedNames.any (·.toLower == target.toLower) then
+          throw <| IO.userError s!"unexpected reference from {entry.name} to managed table {target}"
+  return missing.reverse
+
+def «open» (filename : System.FilePath) (config : Config := {})
+    (preflight : Option SchemaPolicy := none) : IO Connection := do
+  if filename.toString.contains '\x00' then throw <| IO.userError "NUL in SQLite database path"
   let db <- SQLite.open filename config.busyTimeoutMs
+  unless (← readPragmaText db "encoding") == "UTF-8" do
+    throw <| IO.userError "SQLiteFormal requires UTF-8 database encoding"
+  if let some policy := preflight then
+    SQLite.beginTransaction db .deferred
+    try
+      discard <| inspectSchema db policy
+    finally
+      SQLite.rollback db
   SQLite.exec db s!"PRAGMA foreign_keys = {if config.foreignKeys then "ON" else "OFF"}"
   SQLite.exec db s!"PRAGMA journal_mode = {journalModeSqlKeyword config.journalMode}"
   SQLite.exec db s!"PRAGMA synchronous = {synchronousModeSqlKeyword config.synchronousMode}"
@@ -380,7 +545,9 @@ def «open» (filename : System.FilePath) (config : Config := {}) : IO Connectio
 def createSchema (connection : Connection) (schema : Schema) : IO Unit := do
   for table in schema.tables do
     match renderCreateTable table with
-    | .ok sql => SQLite.exec connection.db sql
+    | .ok sql =>
+        if sql.contains '\x00' then throw <| IO.userError "NUL in SQLite schema"
+        SQLite.exec connection.db sql
     | .error error => throwSqliteFormalError error
 
 private partial def readRowCellsFrom
@@ -396,7 +563,10 @@ private partial def readRowCellsFrom
         match (<- stmt.columnType index.toInt32) with
         | .integer => pure <| Value.integer (<- stmt.columnInt64 index.toInt32).toInt
         | .float => pure <| Value.real (<- stmt.columnDouble index.toInt32)
-        | .text => pure <| Value.text (<- stmt.columnText index.toInt32)
+        | .text => do
+            let some text := String.fromUTF8? (← stmt.columnBlob index.toInt32)
+              | throwSqliteFormalError (.typeMismatch "invalid UTF-8 text")
+            pure (Value.text text)
         | .blob => pure <| Value.blob (<- stmt.columnBlob index.toInt32)
         | .null => pure Value.null
       readRowCellsFrom stmt rest (index + 1) ((column, value) :: acc)
@@ -415,15 +585,45 @@ private partial def collectRows
   else
     pure acc.reverse
 
+/-- Rendering alone cannot tell whether a column is an integer primary key.
+    Inspect only schema metadata, preserving SQLite's indexed ORDER BY LIMIT. -/
+private def orderedByIntegerKey (connection : Connection) (table column : String) : IO Bool := do
+  let check ← SQLite.prepare connection.db
+    "SELECT name, upper(type) FROM pragma_table_info(?) WHERE pk > 0"
+  bindValues check [.text table]
+  unless ← check.step do return false
+  let name ← check.columnText 0
+  let affinity ← check.columnText 1
+  let composite ← check.step
+  return !composite && name == column && affinity == "INTEGER"
+
 private def executeRenderedStatement
     (connection : Connection)
     (bound : BoundStatement)
     (rendered : RenderedStatement)
     : IO StatementResult := do
+  if rendered.sql.contains '\x00' then return .failed (.typeMismatch "NUL in SQLite identifier or schema")
+  if let some (table, column, guardSql) := rendered.unitShift then
+    unless ← connection.db.inTransaction do
+      return .failed (.unsupported "integer unit shifts require an explicit transaction")
+    let declared ← connection.db.prepare
+      "SELECT 1 FROM pragma_table_info(?) WHERE name = ? AND upper(type) = 'INTEGER'"
+    bindValues declared [.text table, .text column]
+    unless ← declared.step do
+      return .failed (.typeMismatch "integer unit shift requires an INTEGER column")
+    let check ← connection.db.prepare guardSql
+    bindValues check rendered.values
+    if ← check.step then
+      return .failed (.typeMismatch "integer unit shift requires non-null values in signed 64-bit range")
   let prepared <- SQLite.prepare connection.db rendered.sql
   bindValues prepared rendered.values
   match bound.statement with
+  | .schemaIsEmpty =>
+      pure (.selected ["empty"] (← collectRows prepared ["empty"] []))
   | .select stmt =>
+      if let .ok (some (column, _)) := stmt.keyOrder then
+        unless ← orderedByIntegerKey connection stmt.table column do
+          return .failed (.unsupported "ORDER BY requires one integer primary key")
       let rows <- collectRows prepared stmt.projection []
       pure (.selected stmt.projection rows)
   | .insert _ =>
@@ -547,6 +747,24 @@ def withTransactionExcept
     catch _ =>
       pure ()
     throw error
+
+/-- Run a result-dependent program in a single native transaction. Only a
+    successful continuation can commit. Typed failures roll back, and native
+    connection failures use the existing IO exception channel. -/
+def runProgram (connection : Connection) (mode : TransactionMode)
+    (program : Transactions.Program Failure α) (policy : Option SchemaPolicy := none) :
+    IO (Except Failure α) :=
+  withTransactionExcept connection mode fun transaction => do
+    if let some rules := policy then discard <| inspectSchema connection.db rules
+    let outcome ← program.interpret transaction.execute
+    if let some rules := policy then
+      if let .ok _ := outcome then
+        -- A deferred transaction can still write. Validate all commits,
+        -- but never promote a deferred read to a write just for indexes.
+        let pending ← inspectSchema connection.db rules
+        if mode != .deferred then
+          for sql in pending do SQLite.exec connection.db sql
+    return outcome
 
 private partial def executeStatements
     (connection : Connection)

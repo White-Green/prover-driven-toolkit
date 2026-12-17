@@ -116,10 +116,10 @@ applications can only request operations from this closed vocabulary.
 -/
 inductive Effect : Type -> Type where
   | randomCarrier : Effect IssuedCarrier
-  | hashPassword (password : String) : Effect PddCrypto.Runtime.PasswordHash
+  | hashPassword (password : String) : Effect PddCrypto.PasswordHash
   | verifyPassword
       (password : String)
-      (stored : Option PddCrypto.Runtime.PasswordHash) :
+      (stored : Option PddCrypto.PasswordHash) :
       Effect Bool
   | carrierVerifier (carrier : String) : Effect String
   | digest
@@ -146,12 +146,12 @@ def randomCarrier : M IssuedCarrier :=
 
 def hashPassword
     (password : String)
-    : M PddCrypto.Runtime.PasswordHash :=
+    : M PddCrypto.PasswordHash :=
   PddCore.EffectProgram.perform (.hashPassword password)
 
 def verifyPassword
     (password : String)
-    (stored : Option PddCrypto.Runtime.PasswordHash)
+    (stored : Option PddCrypto.PasswordHash)
     : M Bool :=
   PddCore.EffectProgram.perform (.verifyPassword password stored)
 
@@ -183,10 +183,10 @@ inductive Event where
   | randomCarrier (carrier : IssuedCarrier)
   | passwordHashed
       (password : String)
-      (hash : PddCrypto.Runtime.PasswordHash)
+      (hash : PddCrypto.PasswordHash)
   | passwordChecked
       (password : String)
-      (stored : Option PddCrypto.Runtime.PasswordHash)
+      (stored : Option PddCrypto.PasswordHash)
       (accepted : Bool)
   | carrierDerived (carrier verifier : String)
   | digestComputed
@@ -252,7 +252,7 @@ structure InterpreterConfig where
 
 structure Interpreter where
   private mk ::
-  private dummyPassword : PddCrypto.Runtime.PasswordHash
+  private dummyPassword : PddCrypto.PasswordHash
   private config : InterpreterConfig
 
 def Interpreter.openWithConfig
