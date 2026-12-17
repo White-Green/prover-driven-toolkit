@@ -1,5 +1,7 @@
 # pdd-toolkit
 
+**[日本語の開発ガイド](docs/README.md)** · [新規作成](docs/getting-started.md) · [SQLite での保存](docs/sqlite-quickstart.md) · [永続化の実装](docs/persistence.md) · [状態の版管理](docs/history.md) · [仕様変更](docs/changes.md) · [リリース](docs/releases.md) · [CI](docs/ci.md)
+
 This repository contains the Prover Driven Development core, adapter and
 persistence packages, and the formal boundaries used by those packages.
 The repository root is a Lake umbrella package; component packages retain
@@ -202,7 +204,7 @@ directories. `pdd-core`, `pdd-http`, `pdd-crypto`, `pdd-clock`, `pdd-persist`,
 and `sqlite-formal` currently provide package-local `lake test`
 drivers.
 
-For a new HTTP service, follow the [Lake setup guide](pdd-http/README.md).
+For a new HTTP service, follow the [Lake setup guide](docs/getting-started.md).
 The application defines its own `PddCore.Project` and exposes
 `PddCore.Command.dispatch` through a Lean executable. The `pdd.*` scripts
 are defined by the consuming project's Lake file. The starter includes

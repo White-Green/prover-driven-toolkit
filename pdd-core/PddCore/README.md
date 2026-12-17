@@ -31,7 +31,7 @@ Run `lake exe PddCi --help` in a pinned `pdd-core` checkout for the standalone
 For a specification PR it runs the consumer's `lake run pdd.check --no-llm`.
 For a release it checks the approved Git tree or prepared edition, then runs
 `lake run pdd.check`, `lake build` and `lake test`. See the
-[HTTP example](../../pdd-http/ci/README.md) for the checkout layout.
+[HTTP example](../../docs/ci.md) for the checkout layout.
 
 Source checks classify every Lean file by one artifact-root role, enforce the
 transitive role dependency graph for project imports, including generated
@@ -94,7 +94,8 @@ on the specification branch. On the implementation branch, `release prepare
 and composes the state changes. After committing the implementation and its
 proofs, run `release check` with the same two commits. The TODO sample exposes
 these commands through `lake run pdd.spec` and `lake run pdd.release`.
-See [specification history and release preparation](../SpecHistoryDesign.md).
+See [state history](../../docs/history.md), [release preparation](../../docs/releases.md)
+and the [design notes](../SpecHistoryDesign.md).
 
 For projects with versioned modules, point the default Lake build at
 `ReleaseHistory.Current` using the single-module glob `.one`. Preparation
