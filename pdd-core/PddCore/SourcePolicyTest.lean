@@ -271,8 +271,21 @@ def testVerificationRootOwnership : IO Bool := do
     let valid ← policy.checkVerificationRoots [verified] []
     let outside ← policy.checkVerificationRoots ["Outside.Verified"] []
     let nonLlm ← policy.checkNonLlmRoots [verified]
-    expect "verification roots must be classified and non-LLM roots cannot reach LLM sources"
+    let singleOk ← expect "verification roots must be classified and non-LLM roots cannot reach LLM sources"
       (valid && !outside && !nonLlm)
+    let split := { policy with
+      leanRoot := directory / "Generated"
+      additionalLeanRoots := [directory / "Impl"] }
+    let splitValid ← split.checkVerificationRoots [verified, root ++ ".Impl.Main"] []
+    let splitNonLlm ← split.checkNonLlmRoots [verified]
+    let (overlap, _) ← ({ split with leanRoot := directory }).discoverLeanFiles
+    let (repeated, _) ← ({ split with
+      standaloneLeanFiles := [directory / "Impl" / "Main.lean"] }).discoverLeanFiles
+    let (missing, _) ← ({ split with
+      additionalLeanRoots := [directory / "Missing"] }).discoverLeanFiles
+    let splitOk ← expect "split source roots share import checks and reject duplicate or missing sources"
+      (splitValid && !splitNonLlm && !overlap && !repeated && !missing)
+    pure (singleOk && splitOk)
   finally
     IO.FS.removeDirAll directory
 

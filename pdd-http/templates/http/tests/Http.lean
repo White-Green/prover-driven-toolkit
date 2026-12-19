@@ -30,14 +30,15 @@ private def probe (port : UInt16) (server : IO.Process.Child {}) : Async.Async U
         if let .endHeaders head := event then
           let code := head.status.toCode.toNat
           IO.println s!"GET /health -> {code}"
-          unless 200 ≤ code && code < 300 do throw <| IO.userError "expected a successful response"
+          unless code == 204 do throw <| IO.userError "expected 204 No Content"
           return
     throw <| IO.userError "AppHttp closed the connection without a response"
   throw <| IO.userError "AppHttp did not start"
 
-def main : IO Unit := do
+def main (args : List String) : IO Unit := do
   let port ← freePort
-  let exe := if System.Platform.isWindows then "AppHttp.exe" else "AppHttp"
+  let name := args.headD "AppHttp"
+  let exe := if System.Platform.isWindows then name ++ ".exe" else name
   let server ← IO.Process.spawn { cmd := ".lake/build/bin/" ++ exe, args := #[toString port] }
   try
     Async.Async.block <| Async.Async.race (probe port server) do

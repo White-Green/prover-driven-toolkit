@@ -3,6 +3,49 @@ import PddCore.Trust
 
 open Lean System PddCore.Archive PddCore.ReleasePreparation PddCore.StateHistory
 
+private def compatibilityHistory (repo : FilePath) : IO Unit := do
+  let save := fun (m : Json) => do
+    let bytes := jsonBytes m
+    let sha := digest bytes
+    let name ← Release.manifestRevision m sha
+    Commit.put repo ("releases/" ++ name ++ "/release.json") bytes
+    return { release := name, sha256 := sha : Update.Revision }
+  let first := "2026-01-06T11:30:00Z"
+  let initial ← save (Json.mkObj [("version", toJson 3), ("kind", "lean-history"),
+    ("archivedAt", toJson first), ("parents", Json.mkObj [])])
+  let stamp := "2026-02-14T09:00:00Z"
+  let later := "2026-03-20T05:00:00Z"
+  let manifest := fun (when : String) (p : Update.Revision) =>
+    Json.mkObj [("version", toJson 3), ("kind", "lean-history"), ("archivedAt", toJson when),
+      ("parents", Json.mkObj [("releases/" ++ p.release, toJson p.sha256)]),
+      ("provenance", Json.mkObj [("parents", toJson [p])])]
+  let previous ← save (manifest stamp initial)
+  let latest ← save (manifest later previous)
+  let pin := fun (r : Update.Revision) t => (toJson r).setObjVal! "archivedAt" (toJson (t : String))
+  let expected := Json.mkObj [("asOf", toJson later), ("history", toJson [
+    pin initial first, pin previous stamp, pin latest later])]
+  let writeLock := fun pins => Commit.put repo "release.lock" (jsonBytes (Json.mkObj [
+    ("archive", toJson latest), ("historyPins", pins)]))
+  writeLock expected
+  ensure ((← verifiedHistory repo) == expected) "missing, reordered or incorrectly dated release"
+  for modified in [expected.setObjVal! "history" (toJson [pin latest later]), expected.setObjVal! "asOf" (toJson stamp)] do
+    writeLock modified
+    ensure (!(← (verifiedHistory repo).toBaseIO).isOk) "accepted altered history pins"
+  writeLock expected
+  let bad ← save ((manifest later previous).setObjVal! "provenance" (Json.mkObj [("parents", toJson [initial])]))
+  ensure (!(← (historyPins repo bad).toBaseIO).isOk) "accepted a parent missing from provenance"
+  Commit.put repo ("releases/" ++ initial.release ++ "/release.json") "{}".toUTF8
+  ensure (!(← (verifiedHistory repo).toBaseIO).isOk) "accepted altered parent"
+  let legacy ← save (Json.mkObj [("version", toJson 2), ("kind", "lean-history"),
+    ("release", "undated"), ("parents", Json.mkObj [])])
+  let successor ← save (manifest later legacy)
+  for head in [legacy, successor] do
+    match ← (historyPins repo head).toBaseIO with
+    | .ok _ => throw <| IO.userError "accepted a release without an archival date"
+    | .error e =>
+      ensure (e.toString.contains "undated" && e.toString.contains "missing archivedAt")
+        s!"expected an error identifying the undated ancestor, got {e}"
+
 private def repository (temp : FilePath) : IO Unit := do
   let repo := temp / "repo"
   IO.FS.createDirAll repo
@@ -199,6 +242,109 @@ private def editionLocks (repo : FilePath) : IO Unit := do
 
 /-- The old layout and the new relation are independent inputs. In particular,
     a change of the published layout's type must not rebind the old one. -/
+private def compileModules (root : FilePath) (modules : List String) : IO Unit := do
+  let compiler := (← findSysroot) / "bin" / (if Platform.isWindows then "lean.exe" else "lean")
+  for m in modules do
+    let path := FilePath.mk (leanPath m)
+    let result ← IO.Process.output {
+      cmd := compiler.toString, args := #["-j1", "--trust=0", path.toString, "-o", (path.withExtension "olean").toString]
+      cwd := some root, env := #[("LEAN_PATH", some root.toString)] }
+    ensure (result.exitCode == 0) (result.stdout ++ result.stderr)
+
+private def archiveReferenceFixture (repo : FilePath) : IO Unit := do
+  let put := fun name (text : String) => Commit.put repo name text.toUTF8
+  put "lean-toolchain" "lean4"
+  let sealNode := fun (name : String) (parent : Option Head) => do
+    put (leanPath s!"state.{name}.State")
+      s!"namespace state.{name}\nabbrev SurfaceState := Nat\nend state.{name}\n"
+    if let some p := parent then
+      put (leanPath s!"state.{name}.FromParent") (s!"import state.{p.node}.State\nimport state.{name}.State\n" ++
+        s!"def state.{name}.migrate (s : state.{p.node}.SurfaceState) (t : state.{name}.SurfaceState) := t = s+1\n")
+    let item ← capture repo name parent
+    Commit.put repo (manifestPath name) (jsonBytes (toJson item))
+    Commit.put repo "state/head.json" (jsonBytes (toJson item.head))
+    return item
+  let a ← sealNode "A" none
+  let b ← sealNode "B" (some a.head)
+  let c ← sealNode "C" (some b.head)
+  let save := fun (mod : String) (num : Nat) (state : Head) (parents : List Update.Revision) (service : Bool) => do
+    let entry := fun n => { module := mod, name := mod ++ "." ++ n : Entry }
+    let names := ["driver", "epoch", "storage", "observe"] ++ if service then ["service"] else []
+    let source := s!"namespace {mod}\ndef driver := {num}\ndef epoch (provider : Nat) := provider + driver\n" ++
+      "def storage := driver\ndef observe := driver\n" ++
+      (if service then "def service := driver\n" else "") ++ s!"end {mod}\n"
+    put (leanPath mod) source
+    let info := Json.mkObj [("parents", toJson parents), ("state", toJson state),
+      ("shippedDriver", toJson (entry "driver")), ("shippedEpoch", toJson (entry "epoch")),
+      ("shippedEpochParameters", toJson 1), ("shippedStorage", toJson (entry "storage")),
+      ("binding", Json.mkObj [("target", toJson (entry "observe"))])]
+    let info := if service then info.setObjVal! "shippedService" (toJson (entry "service")) else info
+    let policy := Json.mkObj [("modules", toJson [mod]), ("roots", toJson (names.map entry))]
+    let manifest := Json.mkObj [("version", toJson 3), ("kind", "lean-history"),
+      ("archivedAt", "2026-01-06T11:30:00Z"), ("policy", policy), ("provenance", info),
+      ("parents", Json.mkObj (parents.map fun p => ("releases/" ++ p.release, toJson p.sha256))),
+      ("files", Json.mkObj [(leanPath mod, toJson (digest source.toUTF8))])]
+    let bytes := jsonBytes manifest
+    let sha := digest bytes
+    let name ← Release.manifestRevision manifest sha
+    let dir := "releases/" ++ name ++ "/"
+    Commit.put repo (dir ++ "release.json") bytes
+    put (dir ++ leanPath mod) source
+    return { release := name, sha256 := sha : Update.Revision }
+  let origin := "ReleaseHistory.Origin_first.App"
+  let previous := "ReleaseHistory.E_second.App"
+  let first ← save origin 17 a.head [] true
+  let second ← save previous 23 c.head [first] false
+  let edition := "ReleaseHistory.E_current"
+  let mod := edition ++ ".Previous.Archives"
+  let (refs, source) ← archiveReferences repo mod [a,b,c] second
+  put (leanPath mod) source
+  let app := edition ++ ".App"
+  let current : CurrentRef :=
+    ⟨⟨app, app ++ ".driver"⟩, ⟨app, app ++ ".observe"⟩, some ⟨app, app ++ ".service"⟩⟩
+  let lock := Json.mkObj [("archive", toJson second), ("historyPins", ← historyPins repo second),
+    ("edition", toJson edition), ("state", toJson c.head), ("archiveRefs", toJson mod),
+    ("currentRefs", toJson current)]
+  Commit.put repo "release.lock" (jsonBytes lock)
+  let [one, two] ← verifiedArchiveRefs repo | throw <| IO.userError "missing archived references"
+  ensure (refs == [one, two] && one.release == first.release && two.release == second.release &&
+    one.hasService && !two.hasService && one.parameters == 1 && (← verifiedCurrentRefs repo) == current)
+    "references do not identify the real driver and execution model"
+  let old := one.namespaceName
+  let recent := two.namespaceName
+  put "Check.lean" (s!"import {mod}\nexample : {old}.release = 17 := rfl\n" ++
+    s!"example : {old}.epoch 3 = 20 := rfl\nexample : {old}.service = 17 := rfl\n" ++
+    s!"example : {old}.observe = 17 := rfl\nexample : {recent}.storage = 23 := rfl\n" ++
+    s!"example : {old}.migrate (7 : {old}.surface) 9 := ⟨8, rfl, rfl⟩\n" ++
+    s!"example : {recent}.migrate (7 : {recent}.surface) 7 := rfl\n")
+  compileModules repo ["state.A.State", "state.B.State", "state.B.FromParent", "state.C.State",
+    "state.C.FromParent", origin, previous, mod, "Check"]
+  -- The elaborator runs inside Lean, without the CLI's native filesystem FFI.
+  put "Verify.lean" ("import PddCore.ReleasePreparation.References\nopen PddCore.ReleasePreparation\n" ++
+    "def main : IO Unit := do\n  discard <| verifiedCurrentRefs \".\"\n  discard <| verifiedArchiveRefs \".\"\n")
+  let verified ← IO.Process.output { cmd := "lean", args := #["--run", "Verify.lean"], cwd := some repo }
+  ensure (verified.exitCode == 0) (verified.stdout ++ verified.stderr)
+  let altered := { current with driver := ⟨previous, previous ++ ".driver"⟩ }
+  Commit.put repo "release.lock" (jsonBytes (lock.setObjVal! "currentRefs" (toJson altered)))
+  ensure (!(← (verifiedCurrentRefs repo).toBaseIO).isOk) "accepted a current driver from a different edition"
+  Commit.put repo "release.lock" (jsonBytes lock)
+  ensure (!(← (archiveReferences repo mod [b,c] second).toBaseIO).isOk) "lost the earliest surface state"
+  let latest ← loadJson (repo / "releases" / second.release / "release.json")
+  let info ← field latest "provenance"
+  let foreign : Entry := ⟨origin, origin ++ ".epoch"⟩
+  let changed := latest.setObjVal! "provenance" (info.setObjVal! "shippedEpoch" (toJson foreign))
+  let changedBytes := jsonBytes changed
+  let changedHash := digest changedBytes
+  let changedName ← Release.manifestRevision changed changedHash
+  Commit.put repo ("releases/" ++ changedName ++ "/release.json") changedBytes
+  ensure (!(← (archiveReferences repo mod [a,b,c] ⟨changedName, changedHash⟩).toBaseIO).isOk)
+    "accepted an archived epoch from a different edition"
+  put (leanPath mod) (source.replace (origin ++ ".epoch") (previous ++ ".epoch"))
+  ensure (!(← (verifiedArchiveRefs repo).toBaseIO).isOk) "accepted an edited epoch alias"
+  put (leanPath mod) source
+  put (leanPath origin) "def driver := 0\n"
+  ensure (!(← (verifiedArchiveRefs repo).toBaseIO).isOk) "accepted drift in an older imported edition"
+
 private def storageEdition (root : FilePath) : IO Unit := do
   let put := fun name (text : String) => Commit.put root name text.toUTF8
   put "state/config.json" r#"{"currentModule":"Demo.State","currentNamespace":"Demo","bindings":[{"module":"Demo.Driver","name":"Demo.answer","argument":0}]}"#
@@ -222,6 +368,21 @@ private def storageEdition (root : FilePath) : IO Unit := do
   Commit.put root configPath (jsonBytes (raw.setObjVal! "editableModules" (toJson ["Demo.Storage"])))
   ensure (!(← (PddCore.ReleasePreparation.readConfig root).toBaseIO).isOk)
     "accepted an editable storage contract"
+  let service : Entry := ⟨"Demo.Endpoint", "Demo.service"⟩
+  let continuity : Continuity := ⟨entry, entry, entry, entry, entry, 1⟩
+  let published := raw.setObjVal! "rollover" (toJson
+    { rollover with continuity := some continuity, service := some service })
+  for name in [service.module, rollover.module ++ ".Archives"] do
+    Commit.put root configPath (jsonBytes (published.setObjVal! "editableModules" (toJson [name])))
+    ensure (!(← (PddCore.ReleasePreparation.readConfig root).toBaseIO).isOk)
+      s!"accepted editable service or generated archive references: {name}"
+  Commit.put root configPath (jsonBytes published)
+  let live ← Edition.resolve (← PddCore.ReleasePreparation.readConfig root) (some "ReleaseHistory.E_live")
+  let qualified : Entry := ⟨"ReleaseHistory.E_live.Demo.Endpoint", "ReleaseHistory.E_live.Demo.service"⟩
+  let publishedRoots ← IO.ofExcept <| (← historyRegistration live).getObjValAs? (List Entry) "roots"
+  ensure (live.archiveRefs? == some "ReleaseHistory.E_live.Demo.Generated.Previous.Archives" &&
+    live.currentRefs?.bind (·.service) == some qualified && publishedRoots.contains qualified)
+    "the HTTP service is not bound to the shipped edition"
   Commit.put root configPath (jsonBytes raw)
   let cfg ← PddCore.ReleasePreparation.readConfig root
   let old := Edition.originId "base"
@@ -244,14 +405,8 @@ private def storageEdition (root : FilePath) : IO Unit := do
     s!"example : {previous}.storage = 1 := rfl\n" ++
     s!"example : {next}.Demo.layout = \"new\" := rfl\n" ++
     s!"example : {previous}.migrate = {relation}.migrate := rfl\n")
-  let compiler := (← findSysroot) / "bin" / (if Platform.isWindows then "lean.exe" else "lean")
-  for m in [old ++ "." ++ rollover.module, old ++ ".Demo.Driver", storage.module,
-      relation, previous, next ++ ".Demo.Storage", "Check"] do
-    let path := FilePath.mk (leanPath m)
-    let result ← IO.Process.output {
-      cmd := compiler.toString, args := #["-j1", "--trust=0", path.toString, "-o", (path.withExtension "olean").toString]
-      cwd := some root, env := #[("LEAN_PATH", some root.toString)] }
-    ensure (result.exitCode == 0) (result.stdout ++ result.stderr)
+  compileModules root [old ++ "." ++ rollover.module, old ++ ".Demo.Driver", storage.module,
+    relation, previous, next ++ ".Demo.Storage", "Check"]
 
 namespace tests.ReleasePreparation
 
@@ -403,6 +558,8 @@ def main (args : List String) : IO UInt32 := do
 
 def main : IO Unit := do
   relations
+  withArchiveTempDir compatibilityHistory
+  withArchiveTempDir archiveReferenceFixture
   withArchiveTempDir editionLocks
   withArchiveTempDir storageEdition
   withArchiveTempDir changePhysicalWorld

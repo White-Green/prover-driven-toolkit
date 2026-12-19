@@ -4,6 +4,7 @@
 
 - **まず動かす**なら [SQLite で保存と再起動を試す](sqlite-quickstart.md) で、完成済みの TODO を1件作成し、サーバーを止めても残ることを確認できます。
 - **新しく作る**なら [HTTP サーバーを新しく作る](getting-started.md) から始めます。保存が必要になったら [SQLite の実装](persistence.md) と [状態の版管理](history.md) に進みます。
+- **OpenAPI を直接読み込む**場合は [ディレクトリ別の HTTP プロジェクト](http-spec.md) を参照してください。仕様だけの検査、推奨する定理、永続化の接続先をまとめています。
 - **既存のアプリを変える**なら [仕様と実装の更新](changes.md) で、変更の種類に応じて必要な作業を確認します。
 
 ## 開発の流れ
@@ -29,7 +30,7 @@
 
 ## 実行する場所
 
-コマンドは各ページで指定したディレクトリから実行します。例の `pdd/` は [pdd-toolkit](../README.md) を clone したディレクトリです。
+コマンドは各ページで指定したディレクトリから実行します。例の `pdd/` は [prover-driven-toolkit](../README.md) を clone したディレクトリです。
 `my-server/` は新規アプリ、`state-lab/` は状態管理だけを試す練習用、`todo-sample/` は [別リポジトリの完成例](https://github.com/White-Green/pdd-todo-sample) です。必要なものだけ `pdd/` の隣に用意します。
 
 HTTP 雛形と SQLite カウンター、状態管理の演習はそれぞれ単独で確認できます。永続化付き HTTP サービスを仕上げるには、アプリ固有の操作、保存方法、実行入口、証明の登録が必要です。実装全体は [TODO のディレクトリ案内](https://github.com/White-Green/pdd-todo-sample/blob/main/README.md#内容を確認する入口) から参照できます。

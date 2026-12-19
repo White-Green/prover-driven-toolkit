@@ -1,7 +1,9 @@
 import PddPersist.Refinement
 import PddPersist.DeploymentTest
+import PddPersist.RollingTest
 import PddPersist.MaintenanceTest
 import PddPersist.StoreRelocationTest
+import PddPersist.ConfigTest
 
 namespace PddPersist.RefinementTest
 
@@ -78,5 +80,6 @@ example :
 
 end PddPersist.RefinementTest
 
-def main : IO Unit :=
+def main : IO Unit := do
+  PddPersist.ConfigTest.run
   IO.println "pdd-persist refinement tests passed"

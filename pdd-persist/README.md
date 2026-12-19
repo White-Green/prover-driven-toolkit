@@ -2,6 +2,123 @@
 
 `pdd-persist` is the storage-media-independent persistence layer for PDD.
 
+## Authorizing stores and loading releases
+
+Put the surface state, allowed effect vocabularies and support policy in
+the reviewed application configuration. For example, after importing
+`PddPersistSQLite.Driver` and the module defining `State`, write
+
+```lean
+def storage : PddPersist.Config where
+  state := State
+  drivers := [PddPersistSQLite.driver]
+  compatibility := {
+    data := [⟨.previous 1, .readWritePreserving⟩]
+    concurrent := .previous 1 }
+```
+
+Only the interpreters selected by [setup](PddPersist/Setup.lean) are opened.
+Each adapter needs a membership proof for its driver. Use `Setup.sum` to
+combine two permitted handlers. This does not provide transaction isolation
+between stores. The application still proves its coordination protocol.
+
+For HTTP applications importing [PddToolkit.Http](../PddToolkit/Http.lean),
+`def main := PddHttp.EntryPoint.runPersistent setup app` starts the server
+only after successful initialization. The reviewed `PersistentProfile` fixes
+how storage errors are classified, the raw HTTP handler, and its obligations.
+`app : PddHttp.PersistentApplication profile` supplies the program and proof
+for that handler. The [HTTP test](../PddToolkit/HttpTest.lean) exercises
+both success and a busy store through an actual HTTP body stream.
+
+An initial deployment needs no predecessor. Register a migration executable
+only when the application supplies an archived predecessor and a checked update.
+
+For a subsequent deployment, import `PddPersist.Migrate`, the generated
+predecessor facade and the modules publishing the candidate's declarations. Put
+`def archives := PddPersist.load_archives storage` in the reviewed deployment
+module outside the archived history roots. Replay must never read a newer
+lock. Build from the project root. The elaborator reads `release.lock`,
+reconstructs the parent chain from manifest digests, and embeds the result.
+Rebuild the module when the lock changes. Release verification also checks
+the archive contents and anchors the newest predecessor to the base commit.
+The resulting executable does not read the release tree or the current time.
+
+### Data compatibility and concurrent service
+
+The HTTP example requires read/write support for the last archive and
+preserves its ability to read subsequent writes. A CLI that can read and
+rewrite any old file, with no requirement for the old program to open it
+again, can use `{ data := [⟨.all, .readWrite⟩], concurrent := .previous 0 }`.
+
+| Data mode | Read old image | Write from old image | Old reader understands result |
+| --- | --- | --- | --- |
+| `.unsupported` | — | — | — |
+| `.readWritePreserving` | yes | yes | yes |
+| `.writePreserving` | — | yes | yes |
+| `.read` | yes | — | — |
+| `.readWrite` | yes | yes | — |
+
+A dash leaves the behavior unspecified. Each rule selects archives using
+`.all`, `.previous n`, `.release id` (one archive), `.since id` (inclusive),
+or `.months n`. The inclusive UTC interval ends when the immediate predecessor
+was archived. Calendar subtraction clips to the last day of a shorter month.
+Unknown IDs and overlapping rules fail elaboration. Use `fallback := .read`
+to keep older releases readable alongside a rule for the last release.
+The default fallback is `.unsupported`. Omitting `data` entirely retains
+the default `[⟨.all, .read⟩]`. An explicit `data := []` uses only the fallback.
+
+`concurrent` separately selects the releases that require a coexistence proof
+and defaults to `.previous 1`. A data guarantee by itself never authorizes
+restarting a retired server. The complete lineage remains available in
+`archives.support.history` even when both selections are empty.
+
+The reviewed [deployment plan](PddPersist/Migrate.lean) supplies the update
+interpreter and atomicity model. The actual predecessor determines both the
+starting system and its cut predicate, including when neither selection
+contains any releases. The loader resolves the module and declaration for
+each pin against the generated `Archives` facade. If epochs take arguments,
+use e.g. `PddPersist.load_archives_with storage (ctx : Providers) [ctx.store, ctx.clock]`.
+The same provider context is used for the atomicity and compatibility proofs.
+
+`DataAccess.Attached` requires the archived epoch, its driver, and the old and
+new observations to match the corresponding releases. Reading must use the
+composed surface migration. Writing must use the candidate's shipped program.
+The application still defines the execution semantics and the allowed commands.
+Register a service in `rollover.service` for HTTP and import `PddToolkit.Deployment`.
+The HTTP profile requires both `Plan.Coexists` and `Plan.Migrates` for each
+concurrent pin. The [HTTP guide](../docs/http-spec.md) describes how to
+use the same checked model at the server entrypoint.
+
+`PddPersist.Migrate plan` requires whole-update atomicity and generates the
+following mode-specific obligations for the same candidate.
+
+- Every reachable exit cut of the archived epoch has a represented surface,
+  and at least one such cut exists.
+- Read support requires a current observation at each cut. All observations
+  must satisfy the approved surface migration relation.
+- Write support requires at least one valid command at each cut and a
+  successful execution of every valid command. A success must commit a
+  current image satisfying the write postcondition. A definite rejection
+  must leave the image unchanged. An uncertain outcome permits either.
+  The reviewed execution model must include lost acknowledgements as
+  outcomes, including cases with no response to the caller.
+- Preserving modes also require an archived observation after each commit.
+  Each old and current view must satisfy the reviewed compatibility relation.
+  That relation can allow an older reader to ignore new fields. The proof
+  covers every finite sequence of supported writes, including subsequent
+  writes on images that the archive alone could never produce. Unchanged
+  failures under `.writePreserving` can keep an unreadable initial image.
+
+Data compatibility checks complete commands on stored images. The separate
+deployment proof must still account for actual interleavings, interrupted
+programs, old requests draining during migration, and the admission policy.
+Data compatibility alone does not establish safe concurrent execution.
+
+The [checked migration example](tests/Migrate.lean) uses the same archived
+execution model for both data support and atomicity. `lake test` runs it
+against a generated release tree and checks that an unavailable writer
+and an incompatible legacy view cannot prove the corresponding guarantees.
+
 ## Checking a partial read
 
 [`ObservedCommit`](PddPersist/ObservedCommit.lean) ties the response and both

@@ -8,6 +8,63 @@
 
 ここでは状態型と移行関係を独立して試します。SQLite の操作は [永続化の実装](persistence.md)、実際の移行処理との対応は [リリースと移行](releases.md) で扱います。
 
+## State/State.lean を固定の編集場所にする
+
+新規アプリは `State/State.lean` に通常の Lean の型を書き、CLI が `State/archive/<版>/` に版名付きのコピーを作ります。現行版のコピーも確定時に保存するので、次の変更中も前版の型を参照できます。下のカウンターの例と TODO は版ごとに編集場所が変わる従来の `state/` を使います。両形式は同じプロジェクト内で混在させないでください。
+
+`pdd_core` を依存に持つプロジェクトに、以下の Lake 設定と `.gitattributes` の `State/** text eol=lf` を追加します。
+
+```lean
+lean_lib State where
+  globs := #[.submodules `State]
+
+lean_lib Spec where
+  globs := #[.submodules `Spec]
+```
+
+`State/config.json` に公開先と、状態を使う仕様の検査位置を指定します。
+
+```json
+{
+  "currentModule": "State.Current",
+  "currentNamespace": "State",
+  "aliases": ["Book", "BookshelfState"],
+  "bindings": [{"module": "Spec.Spec", "name": "Spec.initial", "argument": 0}]
+}
+```
+
+1. `lake update` と `lake run pdd.spec next --node S_A` を実行します。既存の `State/State.lean` はそのまま使えます。次の例では永続化する範囲を表層状態全体とします。
+
+   ```lean
+   structure Book where
+     title : String
+
+   structure BookshelfState where
+     books : List Book
+
+   abbrev SurfaceState := BookshelfState
+   abbrev DurableSurfaceState := SurfaceState
+   def durableSurfaceState (s : SurfaceState) := s
+   ```
+
+2. `lake run pdd.spec seal` を実行します。`Spec/Spec.lean` など利用側は `State.Current` を import します。
+
+   ```lean
+   import State.Current
+   def Spec.initial (s : State.BookshelfState) : Prop := s.books = []
+   ```
+
+3. `lake run pdd.spec check` が通ったら、生成された `State/Current.lean`、`State/head.json`、`State/archive/` も含めてコミットします。
+4. 次版では、**編集前に** `lake run pdd.spec next` を実行します。`State/State.lean` の `Book` に `author : Option String` を追加する場合、生成される `State/FromParent.lean` の `exact ?_` を次のように埋めます。
+
+   ```lean
+   exact after.books = before.books.map (fun b => ⟨b.title, none⟩)
+   ```
+
+5. `lake run pdd.spec seal`、`lake run pdd.spec check --base HEAD` の順に実行してからコミットします。CI では `HEAD` の代わりにマージ先の最新コミットを渡します。別の変更が先にマージされた場合は、その状態版を親に下書きを作り直します。
+
+**既存の未管理のファイルを取り込む場合**は、最初に状態の意味を変えずに上の手順 1〜3 だけを行い、元の型と初版の一致をレビューして履歴管理の開始点を確定します。未管理の `State/State.lean` だけがあるコミットは親版を特定できないため、`check --base` の比較元にできません。初版の登録は履歴比較を必須にする前に独立した変更として取り込み、その確定コミット以降を CI の比較元にします。既存データの解釈を変える変更は手順 4 からの別の PR に分けます。
+
 ## 1. 練習用プロジェクトを作る
 
 `pdd` の親ディレクトリから PowerShell 7 で実行します。
@@ -70,7 +127,16 @@ Counter/Current.lean text eol=lf
 | `argument` | 宣言の型を先頭から数えた引数の位置。0 始まりで暗黙引数も含む |
 | `parameters` | 引数型の内部に状態型が含まれる場合、Lean の型適用の引数をたどる位置の列。直接状態型を取る場合は `[]` |
 | `target` | `surface` は表層状態、`durable` は永続化する部分の型 |
+| `projection` | 設定値の中で表層状態を指定する構造体フィールドの完全名。`argument`、`parameters`、`target` は併記しない |
 | `aliases` | `bindings` と同じ階層に置く任意の配列。最新の状態版から公開する追加の型・関数名 |
+
+永続化の設定に表層状態を指定済みなら、`bindings` にその設定を直接登録できます。
+
+```json
+{"module":"Config.PddConfig","name":"Bookshelf.Config.pdd_persist_config","projection":"PddPersist.Config.state"}
+```
+
+検査は `PddPersist.Config.state` が型パラメータのない構造体の `Type` 型フィールドであることを確認し、指定した設定値に適用した結果が現行版の `SurfaceState` に定義上等しいことを Lean カーネルで確かめます。
 
 ## 3. 初版を確定する
 
@@ -178,7 +244,7 @@ git commit -m "Preserve the count and initialize labels"
 1. 既存の `lakefile.lean` に `lean_lib state` を追加します。`Counter` の部分はアプリのライブラリを使います。履歴付きリリースでは `ReleaseHistory` も登録します。依存設定は [永続化の実装](persistence.md) に従います。
 2. アプリの状態を定義し、HTTP の操作前後や CLI の事前・事後条件で使う状態型を `bindings` に登録します。[TODO の登録例](https://github.com/White-Green/pdd-todo-sample/blob/main/state/config.json) では HTTP と CLI の両方を検査します。管理したい状態型とその構成要素は `state/` の版内に置き、過去の版や許可された標準定義を参照します。
 3. `currentModule` を例えば `App.Generated.CurrentSurface` にする場合は、生成器にも同じファイルを登録します。`Project.core.generatedFiles` の中で `PddCore.StateHistory.readConfig`、`readChain` で現行ノードを取得し、`leanPath cfg.currentModule` と `aliasSource cfg node` を戻り値に加えます。封印済みの状態モジュールをソース規則の許可 import に加えます。[TODO の Tooling 設定](https://github.com/White-Green/pdd-todo-sample/blob/main/PddTodo/Tooling/Main.lean) の `coreContribution` と `main` が実例です。
-4. `seal` 後に `lake run pdd.generate` でアプリの契約も再生成し、`spec check` と `lake run pdd.check --no-llm` を実行します。TODO の `lake run pdd.spec` は `lake exe pdd_core/PddHistoryTool spec` の短縮用スクリプトです。HTTP 雛形から始めた場合は後者を使えます。
+4. `seal` 後に `lake run pdd.generate` でアプリの契約も再生成し、`lake run pdd.spec check` と `lake run pdd.check --no-llm` を実行します。`pdd_core` が提供する `lake run pdd.spec` は `lake exe pdd_core/PddHistoryTool spec` の短縮用スクリプトです。
 5. 状態変更のたびに手順 4 の新しい版を追加します。出荷までに複数回変更した場合でも、移行関係は直前の状態版との間に書きます。リリース準備時にその間の関係を順に合成します。
 
 ## 検査で分かること

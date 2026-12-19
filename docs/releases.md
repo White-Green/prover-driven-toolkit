@@ -10,7 +10,7 @@
 | 保存済みの旧版を履歴管理に取り込む | 条件が合う場合に `release adopt` を一度実行する |
 | 稼働版を更新する | 更新元と承認済み仕様の2コミットを指定し、`release prepare` で旧実装を保存する |
 
-以下はアプリのルートで実行します。TODO の `lake run pdd.release` は `lake exe pdd_core/PddHistoryTool release` の短縮用スクリプトです。`prepare` はローカルの Git コミットを作ります。DB の内容や稼働中のプロセスには触れません。
+以下はアプリのルートで実行します。`pdd_core` が提供する `lake run pdd.release` は `lake exe pdd_core/PddHistoryTool release` の短縮用スクリプトです。`prepare` はローカルの Git コミットを作ります。DB の内容や稼働中のプロセスには触れません。
 
 ## 1. 初回配布の前に登録するもの
 
@@ -19,7 +19,7 @@ HTTP 雛形に、アプリ固有の実行モデル、状態の観測方法、移
 ### 依存とファイルの配置
 
 - アプリと `pdd` を隣に置き、`require pdd_toolkit from "../pdd"` を使います。Lake の依存変更時は `lake update` を実行し、`lake-manifest.json` をコミットします。準備時はオフラインで作業するため、両版の依存コミットとビルドに必要なツールを先に用意します。
-- `state/` の初版を [確定](history.md) します。アーカイブ内の改行変換を防ぐため、[TODO の .gitattributes](https://github.com/White-Green/pdd-todo-sample/blob/main/.gitattributes) の `releases/*/** -text` と `ReleaseHistory/** text eol=lf` を参考にします。
+- `State/` または `state/` の初版を [確定](history.md) します。アーカイブ内の改行変換を防ぐため、[TODO の .gitattributes](https://github.com/White-Green/pdd-todo-sample/blob/main/.gitattributes) の `releases/*/** -text` と `ReleaseHistory/** text eol=lf` を参考にします。
 - `AppHttp` の例では、`ReleaseHistory/Current/AppHttp.lean` を作り、`import App.Generated.HttpMain` と末尾改行だけを置きます。`lakefile.lean` に次のライブラリを追加し、既存の `AppHttp` 定義を置き換えます。更新時は CLI が参照先を版付きモジュールへ切り替えます。
 
 ```lean
@@ -37,7 +37,7 @@ lean_exe AppHttp where
 
 | 項目 | 登録するもの |
 |---|---|
-| `specInputs` | 採用する仕様のパス。例は `["api", "state", "App/Spec.lean", "App/Contract.lean"]`。`state` は必須で、実在する入力を列挙する |
+| `specInputs` | 採用する仕様のパス。例は `["api", "State", "Spec"]`。状態ディレクトリは実際の名前で指定する。従来の形式では `state` |
 | `projectTool`・`relationModule` | 生成器を呼ぶ実行対象（通常 `PddProjectTool`）と移行関係の合成先（例 `ReleaseHistory.Relation`） |
 | `dependencies` | 隣接リポジトリの `path` と完全な `commit`、または開発用の `sha256`。同じ依存に両方は指定できない |
 | `parents`・`history` | 旧版の保存が初めてなら `parents: []`。`history.roots` に保存すべき宣言を登録する。別ファイルで管理するときは `history` の代わりに `historyRegistration` でパスを指定する |
@@ -47,6 +47,10 @@ lean_exe AppHttp where
 | `deployment` | 配布記録と稼働環境を照合する場合の役割とフェーズ |
 
 `binding.target` は編集対象の外に置きます。SQLite の物理配置や移行の実装は、その観測条件を満たす範囲で変更できます。
+
+`State/State.lean` を使う場合、`edition.localRoots` には現行版の別名を持つ `State.Current` を含めます。`State.archive` の型は版名をすでに持つため、`State` 全体をリリースごとに複製する指定はできません。
+
+`PddHttp.include_openapi_spec` を使う場合、コマンドを置くモジュールは `PddHttpProfile.Include` を直接 import し、`edition.localRoots` に含めます。`specInputs` にそのソースと YAML、設定を登録してください。`prepare` は各コミットの入力からコマンドを展開し、版付きモジュールに生成した Lean の定義と `PddHttpProfile.IncludedRuntime` の import を保存します。過去の版の検査で現行 YAML を読む必要がなくなります。
 
 `dependencies` には `git -C ../pdd rev-parse HEAD` で得た完全な ID を使います。TODO サンプルのように作業ツリーを使う場合は `lake exe pdd_core/PddHistoryTool release pin-dependency ../pdd` でハッシュを計算します。Git が無視していないファイルは文書も含めて対象です。CI で値を取り直して上書きすると、承認した依存との不一致を見落とします。
 
@@ -97,6 +101,10 @@ lake exe pdd_core/PddHistoryTool release prepare --base $B --spec $S
 | `release.lock` | 更新元、仕様コミット、状態の経路、依存、保存した旧版、新しい `edition` |
 | `ReleaseHistory/E_…/` | 今回の版。ここにある `editableModules` の Lean ファイルを編集する |
 | `ReleaseHistory/Current/` | 出荷対象とテストが参照する版を選ぶ入口 |
+
+`release.lock` の `historyPins.history` は、保存した更新元から親をたどった全履歴を古い順に並べたものです。各要素に版名、マニフェストの SHA-256、保存日時を記録します。`historyPins.asOf` は更新元を保存した UTC 日時で、互換性のサポート期間を再検査する際もこの時点を使います。検査では保存済みマニフェストと親のハッシュから一覧を再構成します。初期登録用の `adoption` ロックにはこの一覧がないため、互換性を参照する移行処理は最初の `prepare` 以降に使います。
+
+旧版を含め、履歴中のいずれかの `release.json` に `archivedAt` がないと、互換性の自動判定はその版名とファイルを示して停止します。元の保存日時と出所を検証できるアーカイブがあるか確認してください。後継版の日時を代用したり、保存済みのマニフェストを書き換えたりしないでください。
 
 `S_A → S_B → S_C` なら生成される関係は `∃ b, migrateAB a b ∧ migrateBC b c` と同じ意味です。中間版を稼働させる必要はありません。状態版が同じなら関係は等値です。
 

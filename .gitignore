@@ -16,6 +16,7 @@
 !/lakefile.lean
 !/lean-toolchain
 !/PddToolkit.lean
+!/PddToolkit/
 !/README.md
 
 **/.lake/

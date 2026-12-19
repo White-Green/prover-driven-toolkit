@@ -1,4 +1,5 @@
 import PddPersistSQLite.Trusted
+import PddPersistSQLite.Setup
 import PddPersistSQLite.ReleaseV1
 import PddPersistSQLite.Progress
 import PddCore.Trust
@@ -195,7 +196,28 @@ private def guardedSmoke (path : System.FilePath) : IO Unit := do
     throw <| IO.userError "out-of-band schema change was accepted"
   IO.println "verified guarded SQLite migration, rollback, indexes and schema drift"
 
+private def app : PddPersist.Config where
+  state := Nat
+  drivers := [PddPersistSqlite.driver]
+
+example : driver ∉ ({ state := Nat } : PddPersist.Config).drivers := by
+  exact List.not_mem_nil
+
+private def startupSmoke (path : System.FilePath) : IO Unit := do
+  let setup := PddPersistSQLite.setup (cfg := app) (.head _) path
+  let code ← setup.run (fun handler args => do
+    unless args == ["8080"] do throw <| IO.userError "lost HTTP startup arguments"
+    let .ok () ← handler.run (.transaction .deferred probe)
+      | throw <| IO.userError "HTTP did not receive a working SQLite handler"
+    return 0) ["8080"]
+  unless code == 0 do throw <| IO.userError "HTTP setup did not start"
+  -- The parent directory does not exist. No handler may be published on failure.
+  let invalid := PddPersistSQLite.setup (cfg := app) (.head _) (path / "missing.sqlite3")
+  let code ← invalid.run (fun _ _ => throw <| IO.userError "started with no database") []
+  unless code != 0 do throw <| IO.userError "SQLite initialization failure ignored"
+
 def smoke : IO Unit := IO.FS.withTempDir fun directory => do
+  startupSmoke (directory / "startup.sqlite3")
   guardedSmoke (directory / "guarded.sqlite3")
   let .ok db ← Service.Interpreter.openResult (directory / "service.sqlite3")
     | throw <| IO.userError "failed to open SQLite"

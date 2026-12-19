@@ -118,6 +118,13 @@ structure Project where
   sourcePolicy? : Option ProjectSourcePolicy := none
   releaseArchives : List ReleaseArchive := []
   surfaceHistory : Bool := false
+  /-- Additional interface-specific requirements on the prepared edition.
+      The release verifier checks the lock against reviewed configuration. -/
+  checkPrepared : IO Unit := pure ()
+  /-- A new project can already have a sealed State/ before its first deployment. -/
+  stateHistoryOnly : Bool := false
+  /-- Only controls the human-readable report. The kernel audit is mandatory. -/
+  emitAssumptionReports : Bool := true
 
 def Project.contributions (project : Project) : List Contribution :=
   project.core :: project.adapters
@@ -189,7 +196,8 @@ def Project.collectGeneratedFiles (project : Project) : IO (List GeneratedFile) 
     | none => pure ()
     | some check =>
         let effective := project.materializeAssumptionCheck check
-        files := files ++ [(effective.generatedFile, effective.render)]
+        if project.emitAssumptionReports then
+          files := files ++ [(effective.generatedFile, effective.render)]
   match project.applicationRoots? with
   | none => pure ()
   | some roots =>
@@ -502,6 +510,7 @@ def Project.check (project : Project) (includeLlm : Bool := true)
   -- The active implementation and its full verification root belong to the
   -- prepared edition. The shared source tree supplies the approved contracts.
   let checkTemplateImpl := includeLlm && !(← project.usesPreparedEdition)
+  if includeLlm && !checkTemplateImpl then project.checkPrepared
   for archive in project.releaseArchives do
     let args := ["verify", archive.revision, archive.path.toString, archive.sha256, "--linked"]
     if (← runReleaseArchive args) != 0 then
@@ -528,11 +537,11 @@ def Project.check (project : Project) (includeLlm : Bool := true)
     IO.println s!"pdd.check: project `{project.name}` stopped before Lean verification"
     pure false
   else
-    if project.surfaceHistory then
+    if project.surfaceHistory || project.stateHistoryOnly then
       let release := match restored with
         | none => ["release", "check-local"]
         | some (manifest, pin) => ["release", "check-restored", manifest, pin]
-      for args in ([["spec", "check"]] ++ (if includeLlm then [release] else [])) do
+      for args in ([["spec", "check"]] ++ (if includeLlm && project.surfaceHistory then [release] else [])) do
         let proc ← IO.Process.spawn {
           cmd := ← lakeExecutable
           args := #["exe", "pdd_core/PddHistoryTool"] ++ args.toArray

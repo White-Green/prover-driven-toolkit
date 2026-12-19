@@ -1,25 +1,9 @@
 import PddCore.Runtime
 import PddPersist.Failure
+import PddPersistSQLite.Driver
 import PddPersistSQLite.Runtime
 
 namespace PddPersistSQLite.Service
-
-/--
-The sole public database operation.  Applications provide a reified program;
-they never receive a native connection, callback, or raw-SQL capability.
--/
-inductive Effect : Type -> Type where
-  | transaction
-      (mode : TransactionMode)
-      (program : TransactionProgram result) :
-      Effect result
-
-abbrev M := PddCore.EffectProgram Effect
-
-def transaction
-    (mode : TransactionMode)
-    (program : TransactionProgram result) : M result :=
-  PddCore.EffectProgram.perform (.transaction mode program)
 
 abbrev SchemaPolicy := SQLiteFormal.Runtime.SchemaPolicy
 abbrev ManagedFormat := SQLiteFormal.Runtime.ManagedFormat

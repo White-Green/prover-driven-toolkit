@@ -1,5 +1,6 @@
 import Lean.Parser.Module
 import PddCore.ReleasePreparation.Workspace
+import PddCore.ReleasePreparation.Expansion
 import PddCore.ProjectSourcePolicy
 
 namespace PddCore.ReleasePreparation.Edition
@@ -20,7 +21,8 @@ private def validate (ec : EditionConfig) : IO Unit := do
   ensure (!ec.localRoots.isEmpty && !ec.executables.isEmpty) "register edition module roots and shipped executables"
   for n in ec.localRoots ++ ec.generatedRoots do
     discard <| leanName n
-    ensure (!(within ["Init", "Std", "Lean", "Lake", "ReleaseHistory", "state"] n))
+    ensure (n != "State" && !(within ["Init", "Std", "Lean", "Lake", "ReleaseHistory", "state",
+      "State.archive", "State.State", "State.FromParent"] n))
       s!"reserved edition module: {n}"
   for e in ec.executables do
     identifier e.target
@@ -69,6 +71,7 @@ def resolve (cfg : Config) (edition : Option String) : IO Config := do
     module := versioned editionName r.module
     driver := entry r.driver
     storage := r.storage.map entry
+    service := r.service.map entry
     continuity := r.continuity.map fun h => { h with
       epoch := entry h.epoch, handoff := entry h.handoff, admission := entry h.admission, coverage := entry h.coverage }
     incomingKey := qualify r.incomingKey
@@ -116,7 +119,8 @@ private def slice (source : ByteArray) (start stop : String.Pos.Raw) :=
 
 /-- Only identifiers identified by Lean's import grammar are rewritten. The
     candidate body is placed in its edition's namespace; saved inputs are never edited. -/
-private def parseSource (text path : String) (rename : String → String) : IO Source := do
+private def parseSource (text path : String) (rename : String → String)
+    (root : FilePath) : IO Source := do
   let input := Parser.mkInputContext text path
   let (stx, _, messages) ← Parser.parseHeader input
   ensure (!messages.hasErrors) s!"invalid Lean import header in {path}"
@@ -134,12 +138,15 @@ private def parseSource (text path : String) (rename : String → String) : IO S
     imported := name :: imported
     let start := mod.raw.getPos?.get!
     let stop := mod.raw.getTailPos?.get!
+    let replacement := if name == Expansion.generator then Expansion.runtime else rename name
     header := header ++ slice bytes pos start ++
-      (if rename name == name then slice bytes start stop else rename name)
+      (if replacement == name then slice bytes start stop else replacement)
     pos := stop
   let stop := stx.raw.getTailPos?.getD 0
-  return ⟨imported.reverse, header ++ slice bytes pos stop,
-    String.fromUTF8! (bytes.extract stop.byteIdx bytes.size)⟩
+  let body ← if imported.contains Expansion.generator then
+      Expansion.capture root path bytes stop.byteIdx
+    else pure (String.fromUTF8! (bytes.extract stop.byteIdx bytes.size))
+  return ⟨imported.reverse, header ++ slice bytes pos stop, body⟩
 
 private def editionNamespace (ec : EditionConfig) (edition moduleName : String) :=
   if ec.executables.any (·.module == moduleName) then versioned edition moduleName else edition
@@ -166,7 +173,7 @@ private def writeEdition (root : FilePath) (path content : String) (replace := f
 def materialize (root : FilePath) (cfg : Config) (edition : String) (head : StateHistory.Node)
     (previous : Option String := none) (archive : Option Update.Revision := none)
     (shipped : Option Entry := none) (origin := false) (shippedEpoch : Option Entry := none)
-    (shippedStorage : Option Entry := none) : IO (List String) := do
+    (shippedStorage : Option Entry := none) (archiveSource : Option String := none) : IO (List String) := do
   let some ec := cfg.edition | return []
   validate ec
   discard <| leanName edition
@@ -191,6 +198,16 @@ def materialize (root : FilePath) (cfg : Config) (edition : String) (head : Stat
   let mut todo := ((roots ++ statements).map (·.module) ++ extras).filter (within ec.localRoots)
   let mut seen := []
   let mut outputs := []
+  let mut archiveImports := []
+  if let some source := archiveSource then
+    let some r := cfg.rollover | throw <| IO.userError "Archive references require a rolling predecessor"
+    let mod := r.module ++ ".Archives"
+    let name := versioned edition mod
+    let path := leanPath name
+    writeEdition root path source
+    seen := [mod]
+    outputs := [path]
+    archiveImports := [name]
   if !origin then
     -- Keep test programs outside the shipped module graph. Their imports can
     -- bring in additional edition-local modules such as migration fixtures.
@@ -198,7 +215,7 @@ def materialize (root : FilePath) (cfg : Config) (edition : String) (head : Stat
       let file := leanPath name
       let rename := fun (n : String) =>
         if within ec.localRoots n || n == cfg.relationModule then versioned edition n else n
-      let test ← parseSource (← IO.FS.readFile (← checkedPath root file)) file rename
+      let test ← parseSource (← IO.FS.readFile (← checkedPath root file)) file rename root
       let localImports := test.imports.filter fun n => within ec.localRoots n && n != cfg.relationModule
       todo := localImports ++ todo
       let scope := if test.imports.any (fun n => rename n != n) then s!"\n\nopen {edition}\n" else ""
@@ -222,7 +239,7 @@ def materialize (root : FilePath) (cfg : Config) (edition : String) (head : Stat
           else pure none
         let relation := versioned edition cfg.relationModule
         let imports := (old.module :: prior.toList.map (·.module) ++
-          storage.toList.flatMap (fun c => [c.module, relation])).eraseDups
+          storage.toList.flatMap (fun c => [c.module, relation]) ++ archiveImports).eraseDups
         let header := String.join (imports.map fun m => "import " ++ m ++ "\n")
         let epoch := prior.elim "" fun e => s!"abbrev epoch := _root_.{e.name}\n"
         let aliases := storage.elim "" fun c =>
@@ -246,7 +263,7 @@ def materialize (root : FilePath) (cfg : Config) (edition : String) (head : Stat
     let rename := fun (n : String) =>
       let m := original n
       if within ec.localRoots m || m == cfg.relationModule then versioned edition m else n
-    let source ← parseSource content file rename
+    let source ← parseSource content file rename root
     for dep in source.imports do
       let name := original dep
       if (within ec.localRoots name && name != cfg.relationModule) ||

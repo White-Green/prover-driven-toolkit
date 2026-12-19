@@ -468,6 +468,34 @@ private def binderDomain (type : Expr) (index : Nat) : Option Expr := do
   | 0 => return domain
   | n+1 => binderDomain body n
 
+private def fieldName (ctor : Expr) (index : Nat) : Option Name := do
+  let .forallE name _ body _ := ctor | none
+  match index with
+  | 0 => return name
+  | n+1 => fieldName body n
+
+/-- Extensions stay disabled during the audit. Check the kernel projection
+    and the matching constructor field directly. A function returning the
+    expected type regardless of the receiver cannot stand in for a field. -/
+private def verifyProjection (env : Environment) (config : ConstantInfo) (field : Name)
+    (surface : Expr) : IO Unit := do
+  let invalid := s!"{field} must be a direct Type-valued field of a non-parameterized structure"
+  let projection ← constant env field
+  let some (.lam _ (.const receiver []) (.proj structureName index (.bvar 0)) _) := projection.value?
+    | throw (IO.userError invalid)
+  let .inductInfo info ← constant env structureName | throw (IO.userError invalid)
+  let [ctor] := info.ctors | throw (IO.userError invalid)
+  let some name := fieldName (← constant env ctor).type index | throw (IO.userError invalid)
+  ensure (receiver == structureName && info.numParams == 0 && info.numIndices == 0 &&
+    structureName ++ name == field && (← ownerOf env field) == (← ownerOf env structureName) &&
+    projection.levelParams.isEmpty && config.levelParams.isEmpty) invalid
+  let actual := mkApp (mkConst field) (mkConst config.name)
+  let .ok type := Kernel.check env {} actual
+    | throw <| IO.userError s!"{field} cannot be applied to {config.name}"
+  ensure (Kernel.isDefEq env {} type (mkSort 1) matches .ok true) invalid
+  ensure (Kernel.isDefEq env {} actual surface matches .ok true)
+    s!"{field} applied to {config.name} must select the current surface state"
+
 /-- Audit elaborated state declarations and registered positions in public contracts. -/
 private def verifyState (request : Json) : IO Unit := do
   let modules ← IO.ofExcept <| request.getObjValAs? (List String) "modules"
@@ -511,14 +539,17 @@ private def verifyState (request : Json) : IO Unit := do
   for b in bindings do
     let ci ← constant env b.name.toName
     ensure ((← ownerOf env ci.name) == b.module.toName) s!"unexpected owner for {ci.name}"
-    let some dom := binderDomain ci.type b.argument
-      | throw <| IO.userError s!"missing argument {b.argument} of {b.name}"
-    let mut actual := dom
-    for i in b.parameters do
-      let some arg := actual.getAppArgs[i]? | throw <| IO.userError s!"bad type path in {b.name}"
-      actual := arg
-    ensure (equal actual (if b.target == "surface" then surface else durable))
-      s!"{b.name}, argument {b.argument} at {b.parameters}, must use {node.node}'s {b.target} state"
+    match b.site with
+    | .projection field => verifyProjection env ci field.toName surface
+    | .argument index parameters target =>
+      let some dom := binderDomain ci.type index
+        | throw <| IO.userError s!"missing argument {index} of {b.name}"
+      let mut actual := dom
+      for i in parameters do
+        let some arg := actual.getAppArgs[i]? | throw <| IO.userError s!"bad type path in {b.name}"
+        actual := arg
+      ensure (equal actual (if target == "surface" then surface else durable))
+        s!"{b.name}, argument {index} at {parameters}, must use {node.node}'s {target} state"
   let mut visited : NameSet := {}
   let mut queue := roots.map fun n => (n, [n])
   let authorized := leanFoundationalAxioms.map (·.name)

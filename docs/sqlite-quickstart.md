@@ -11,7 +11,7 @@ Git と elan を用意し、両リポジトリを読めるアカウントで親�
 取得済みの場合は既存のディレクトリで進めてください。2つのディレクトリを同じ階層に置きます。
 
 ```powershell
-git clone https://github.com/White-Green/pdd-toolkit.git pdd
+git clone https://github.com/White-Green/prover-driven-toolkit.git pdd
 git clone https://github.com/White-Green/pdd-todo-sample.git todo-sample
 Set-Location todo-sample
 lake --version

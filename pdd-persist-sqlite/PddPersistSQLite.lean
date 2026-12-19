@@ -5,6 +5,7 @@ import PddPersistSQLite.Project
 import PddPersistSQLite.ReleaseV1
 import PddPersistSQLite.Runtime
 import PddPersistSQLite.Service
+import PddPersistSQLite.Setup
 import PddPersistSQLite.ServiceSemantics
 import PddPersistSQLite.Transaction
 import PddPersistSQLite.Upgrade

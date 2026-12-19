@@ -31,6 +31,11 @@ private def suite (root : FilePath) : IO Unit := do
   let mainPR ← githubTarget "pull_request" "x/y" spec (pr "main" base base)
   ensure (mainPR == ⟨.spec, base, spec⟩) "main PR did not select the prospective merge"
   check mainPR
+  checkDirectory root mainPR none "LLMGenerated"
+  rejects "a spec PR changing the implementation directory" (checkDirectory root mainPR none "App")
+  rejects "a missing specification hash" (gitRequest .release ["--base", base, "--candidate", spec])
+  rejects "conflicting policies" (gitRequest .spec
+    ["--base", base, "--candidate", spec, "--editable-dir", "App", "--history"])
   rejects "a fork PR" (githubTarget "pull_request" "x/y" spec (pr "main" base base "fork/y"))
   rejects "an unrelated branch" (githubTarget "pull_request" "x/y" spec (pr "other" base spec))
   rejects "an empty edit list" (checkTree root mainPR [])
@@ -49,6 +54,11 @@ private def suite (root : FilePath) : IO Unit := do
   ensure (releasePR == ⟨.release, base, head⟩) "release PR did not select its head"
   rejects "implementation changes on main" (check ⟨.spec, base, head⟩)
   rejects "a release without an approved request" (check releasePR)
+  let input ← gitRequest .release ["--base", base, "--spec", spec, "--candidate", head, "--editable-dir", "App"]
+  ensure (input.target == releasePR && input.editableDirectory == some "App") "Git flag mismatch"
+  checkDirectory root releasePR input.spec "App"
+  rejects "a short specification SHA" (checkDirectory root releasePR (some "HEAD") "App")
+  rejects "a release changing protected sources" (checkDirectory root releasePR input.spec "LLMGenerated")
   let request := "refs/tags/pdd/request/" ++ base
   discard <| git #["update-ref", request, head]
   rejects "a request outside main" (check releasePR)

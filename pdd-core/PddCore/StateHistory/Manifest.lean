@@ -31,13 +31,23 @@ structure Origin where
   modules : List String
 deriving ToJson, FromJson
 
+inductive BindingSite where
+  | argument (index : Nat) (parameters : List Nat) (target : String)
+  | projection (field : String)
+deriving BEq
+
 structure Binding where
   module : String
   name : String
-  argument : Nat
-  parameters : List Nat := []
-  target : String := "surface"
-deriving ToJson, BEq
+  site : BindingSite
+deriving BEq
+
+instance : ToJson Binding where
+  toJson b := Json.mkObj <| [("module", toJson b.module), ("name", toJson b.name)] ++
+    match b.site with
+    | .argument index parameters target =>
+      [("argument", toJson index), ("parameters", toJson parameters), ("target", toJson target)]
+    | .projection field => [("projection", toJson field)]
 
 private def defaultField [FromJson α] (j : Json) (key : String) (value : α) : Except String α := do
   match (← j.getObj?).get? key with
@@ -45,10 +55,16 @@ private def defaultField [FromJson α] (j : Json) (key : String) (value : α) : 
   | some found => fromJson? found
 
 instance : FromJson Binding where
-  fromJson? j := return {
-    module := ← j.getObjValAs? String "module", name := ← j.getObjValAs? String "name"
-    argument := ← j.getObjValAs? Nat "argument"
-    parameters := ← defaultField j "parameters" [], target := ← defaultField j "target" "surface" }
+  fromJson? j := do
+    let obj ← j.getObj?
+    let site ← if obj.contains "projection" then do
+        if ["argument", "parameters", "target"].any obj.contains then
+          throw "A state projection cannot specify argument, parameters or target"
+        pure (BindingSite.projection (← j.getObjValAs? String "projection"))
+      else do
+        pure (BindingSite.argument (← j.getObjValAs? Nat "argument")
+          (← defaultField j "parameters" []) (← defaultField j "target" "surface"))
+    return { module := ← j.getObjValAs? String "module", name := ← j.getObjValAs? String "name", site }
 
 structure Config where
   currentModule : String
@@ -72,8 +88,31 @@ def identifier (s : String) : IO Unit := do
   discard <| leanName s
   ensure (!s.contains '.' && s != "_") s!"expected a single module identifier: {s}"
 
-def nodeDir (id : String) := "state/" ++ id
-def declPrefix (id : String) := "state." ++ id
+/-- New projects use a stable editable State/ directory. Inspect actual
+    directory entries: on a case-insensitive volume pathExists cannot
+    distinguish this from the existing state/<node>/ layout. -/
+def stateRoot (root : FilePath) : IO String := do
+  let names := (← readEntries root).map (·.fileName)
+  ensure (!(names.contains "State" && names.contains "state"))
+    "ambiguous state history: use either State/ or state/"
+  return if names.contains "State" then "State" else "state"
+
+/-- Qualified ids distinguish the two layouts without changing any
+    previously sealed node's identity or compiled namespace. -/
+def archivePrefix := "State.archive."
+
+def nodeId (dir id : String) :=
+  if dir == "State" then archivePrefix ++ id else id
+
+def checkId (dir id : String) : IO Unit := do
+  let short := (id.dropPrefix archivePrefix).toString
+  identifier short
+  ensure (nodeId dir short == id) s!"state node {id} does not belong to {dir}/"
+
+def nodeDir (id : String) :=
+  if id.startsWith archivePrefix then id.replace "." "/" else "state/" ++ id
+def declPrefix (id : String) :=
+  if id.startsWith archivePrefix then id else "state." ++ id
 def leanPath (mod : String) := mod.replace "." "/" ++ ".lean"
 def leanModule (path : String) := (path.dropEnd 5).toString.replace "/" "."
 def manifestPath (id : String) := nodeDir id ++ "/node.json"
@@ -89,16 +128,23 @@ def checkedPath (root : FilePath) (rel : String) : IO FilePath := do
   return expected
 
 def readConfig (root : FilePath) : IO Config := do
-  let cfg : Config ← IO.ofExcept <| fromJson? (← loadJson (← checkedPath root "state/config.json"))
+  let dir ← stateRoot root
+  let cfg : Config ← IO.ofExcept <| fromJson? (← loadJson (← checkedPath root (dir ++ "/config.json")))
   for n in [cfg.currentModule, cfg.currentNamespace] do discard <| leanName n
   ensure (!cfg.currentModule.startsWith "state." && !cfg.bindings.isEmpty)
     "state config requires a generated module outside state/ and a public specification binding"
+  if dir == "State" then
+    ensure (!cfg.currentModule.toLower.startsWith "state." || cfg.currentModule == "State.Current")
+      "use State.Current or a generated module outside State/ for state aliases"
   let all := ["SurfaceState", "DurableSurfaceState", "durableSurfaceState"] ++ cfg.aliases
   for n in all do discard <| leanName n
   ensure (all.eraseDups == all) "duplicate current state alias"
   for b in cfg.bindings do
     for n in [b.module, b.name] do discard <| leanName n
-    ensure (["surface", "durable"].contains b.target) s!"unknown binding target {b.target}"
+    match b.site with
+    | .argument _ _ target =>
+      ensure (["surface", "durable"].contains target) s!"unknown binding target {target}"
+    | .projection field => discard <| leanName field
   return cfg
 
 private partial def inputs (root : FilePath) (rel : String) (top : Bool) : IO (List Input) := do
@@ -120,7 +166,7 @@ private partial def inputs (root : FilePath) (rel : String) (top : Bool) : IO (L
   return files.mergeSort (fun a b => a.path <= b.path)
 
 def capture (root : FilePath) (id : String) (parent : Option Head) : IO Node := do
-  identifier id
+  checkId (← stateRoot root) id
   let files ← inputs root (nodeDir id) true
   let has := fun (s : String) => files.any (fun f => f.path == nodeDir id ++ "/" ++ s)
   ensure (has "State.lean" && has "FromParent.lean" == parent.isSome)
@@ -138,7 +184,7 @@ def capture (root : FilePath) (id : String) (parent : Option Head) : IO Node := 
 /-- Seal the same UTF-8 text bytes that Git stores under state/** eol=lf,
     including drafts edited with a Windows editor. Never rewrite a sealed node. -/
 def normalizeDraft (root : FilePath) (id : String) : IO Unit := do
-  identifier id
+  checkId (← stateRoot root) id
   if ← (← checkedPath root (manifestPath id)).pathExists then return
   for input in ← inputs root (nodeDir id) true do
     let file ← checkedPath root input.path
@@ -150,19 +196,21 @@ def Node.head (node : Node) : Head :=
   ⟨node.node, digest (jsonBytes (toJson node))⟩
 
 def readHead (root : FilePath) : IO Head := do
-  let bytes ← IO.FS.readBinFile (← checkedPath root "state/head.json")
+  let dir ← stateRoot root
+  let bytes ← IO.FS.readBinFile (← checkedPath root (dir ++ "/head.json"))
   let head : Head ← IO.ofExcept <| fromJson? (← readJson bytes)
   ensure (bytes == jsonBytes (toJson head)) "state head is not its generated canonical form"
-  identifier head.node
+  checkId dir head.node
   checkSha head.sha256
   return head
 
 /-- Validate every node and its input bytes before returning oldest first. -/
 def readChain (root : FilePath) : IO (List Node) := do
+  let dir ← stateRoot root
   let mut current := some (← readHead root)
   let mut chain : List Node := []
   while let some head := current do
-    identifier head.node
+    checkId dir head.node
     ensure (!chain.any (fun n => n.node == head.node)) s!"state history cycle at {head.node}"
     let data ← IO.FS.readBinFile (← checkedPath root (manifestPath head.node))
     let node : Node ← IO.ofExcept <| fromJson? (← readJson data)

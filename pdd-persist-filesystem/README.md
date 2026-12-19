@@ -2,6 +2,10 @@
 
 Formal filesystem persistence model for locally owned files.
 
+Import `PddPersistFilesystem.Driver` to include
+`PddPersistFilesystem.driver` in a reviewed `PddPersist.Config.drivers` list.
+The permission authorizes the typed `FileEffect` vocabulary.
+
 This package does not currently provide an OS interpreter and must not be
 treated as an executable filesystem backend. It specifies the observable
 protocol expected from a future runtime package: acquire an invocation-owned

@@ -1302,6 +1302,13 @@ structure OperationContractRenderConfig where
   openNamespaces : List String := []
   /-- State and output binders following the operation's typed request payload. -/
   binders : List OpenApiBinder
+  /-- Bind the selected presentation in operations that accept credentials. -/
+  credentialLocals : Operation → String → String := fun _ _ => ""
+  /-- The namespace providing the wire body types for typed HTTP requests. -/
+  httpBodyNamespace : Option String := none
+  /-- In an included application, check properties inside the certified
+      transition, with the actual operation/status payload in scope. -/
+  replyConstructor? : Option (String → Nat → String) := none
 
 private def indentLeanText (indent text : String) : String :=
   String.intercalate "\n" <|
@@ -2348,7 +2355,8 @@ private def Document.wirePropertyCertificateLean
 def openApiPropertyObligationsLean
     (_sourceName : String)
     (config : OpenApiPropertyObligationsRenderConfig)
-    (document : Document) (wireModule : Option String := none) :
+    (document : Document) (wireModule : Option String := none)
+    (inContracts : Bool := false) :
     Except String String := do
   let config := if config.wire?.isNone then config else
     let rawBinders : List OpenApiBinder := [
@@ -2368,7 +2376,7 @@ def openApiPropertyObligationsLean
           wire.executionBinders.map (·.name) ++ wire.executionLocals.map (·.1) ++ config.domainContext.binders.map (·.name)
         if let name :: _ := PddCore.duplicateStrings ((reserved.eraseDups) ++ aliases ++ customNames) then
           throw s!"{_sourceName}: {operation.operationId}.{property.id}: ambiguous OpenAPI theorem binder `{name}`"
-  let properties := document.openApiProperties config
+  let properties := if inContracts then [] else document.openApiProperties config
   if config.wire?.isNone && document.operations.any (fun op => !op.rejections.isEmpty) then
     throw s!"{_sourceName}: raw request rejections require the HTTP wire codec"
   let obligations := (config.wire?.map (document.boundaryObligations config)).getD []
@@ -2383,6 +2391,7 @@ def openApiPropertyObligationsLean
     "namespace " ++ config.namespaceName ++ "\n\n" ++
     renderLeanOpenNamespaces config.openNamespaces ++
     (if wireModule.isNone then document.wireTypesLean else "") ++
+    config.replyDeclarations ++
     document.generatedBodySupportLean config.bodyRenderConfig config.wire? ++
     (config.wire?.map (fun w =>
       "def DecodedAt (endpoint : " ++ config.endpointIdType ++ ") (httpReq : Std.Http.Request String)\n" ++
@@ -2686,7 +2695,8 @@ def openApiHttpServerLean
     match document.operations.find? fun operation =>
         operation.operationId == assignment.operationId with
     | some operation =>
-        if operation.requestSchemaName.isNone && !assignment.fromCredential then
+        if operation.requestSchemaName.isNone && !assignment.fromCredential &&
+            !assignment.fromRequestHead then
           failure _sourceName "server.requestBodyDerivedAssignments"
             s!"targets bodyless operation `{assignment.operationId}`"
     | none => pure ()
@@ -3126,6 +3136,7 @@ structure ApplicationRequestField extends ApplicationRequestExtraField where
   /-- Initialize only this additional field from the operation's HTTP credential.
       The callback has type `Credential.Presentation → FieldType`. -/
   fromHttpCredential : Option String := none
+  fromRequestHead : Bool := false
 
 structure ApplicationRequestRenderConfig where
   imports : List String
@@ -3208,7 +3219,11 @@ def ApplicationRequestRenderConfig.bodyAssignments (config : ApplicationRequestR
           { operationId := operation.operationId, targetFieldName := field.name, valueExpr := render bodyFields }).toList ++
         (field.fromHttpCredential.map fun render =>
           { operationId := operation.operationId, targetFieldName := field.name, fromCredential := true,
-            valueExpr := "(" ++ render ++ ") (credentialPresentationFromHeaders operation request.line.headers)" }).toList
+            valueExpr := "(" ++ render ++ ") (credentialPresentationFromHeaders operation request.line.headers)" }).toList ++
+        (if field.fromRequestHead then
+          [{ operationId := operation.operationId, targetFieldName := field.name,
+             fromRequestHead := true, valueExpr := "request.line" }]
+         else [])
 
 private def applicationGeneratedPayloadField?
     (config : ApplicationRequestRenderConfig)
@@ -3347,6 +3362,41 @@ def ApplicationRequestRenderConfig.nullaryOperations
   return payloads.filterMap fun payload =>
     if payload.fields.isEmpty then some payload.operation.operationId else none
 
+def OperationContractRenderConfig.propertyNames (config : OperationContractRenderConfig)
+    (op : Operation) : List String :=
+  if config.replyConstructor?.isNone then [] else
+    (wireProperties op).map fun (_, _, id) => op.specName.getD "" ++ "." ++ sanitizeOpenApiName id
+
+/-- A response property sees the same response head as the operation and
+    the schema selected by its status. The branch test uses the constructor,
+    whose endpoint and status are checked before invoking the operation. -/
+private def Document.replyPropertyLean (doc : Document) (op : Operation) (ns : String)
+    (reserved : List String) (ctor : String → Nat → String) (response? : Option Response) (property : Property) :
+    Except String String := do
+  let ctx := mergeOpenApiContext (mergeOpenApiContext doc.globalContext op.context) property.context
+  let aliases := ["httpReq", "httpResp", "requestBody", "requestParams", "response", "responseBody"]
+  let params := (doc.parameterFields op).map (·.leanName)
+  if let duplicate :: _ := PddCore.duplicateStrings
+      (reserved.eraseDups ++ aliases ++ params ++ ctx.binders.map (·.name)) then
+    throw s!"{op.operationId}.{property.id}: ambiguous OpenAPI theorem binder {duplicate}"
+  let locals := "let httpReq := req\nlet requestBody := req.body\nlet response := res.body\n" ++
+    (if op.parameters.isEmpty then "" else
+      "let requestParams : " ++ ns ++ "." ++ operationRequestParamsTypeName op.operationId ++ " := " ++
+        openApiBindingLiteral "payload" (doc.parameterFields op) ++ "\n")
+  let claim := "let httpResp := res\n" ++
+    (if ctx.binders.isEmpty then "" else "∀ " ++ renderOpenApiBinders ctx.binders ++ ",\n") ++
+    renderOpenApiAssumptions (op.specName.getD "") ctx.assumptions ++ "(" ++ property.statement ++ ")"
+  let some r := response? | return locals ++ claim
+  if r.failureCondition.isSome then
+    throw s!"{op.operationId}.{property.id}: transport failures have no application reply"
+  let (arg, body) := if r.schemaName.isSome then (" responseBody", "responseBody") else ("", "()")
+  let branch := "let res := { res with body := " ++ body ++ " }\n" ++ claim
+  return locals ++ "match res.body with\n| ." ++ ctor op.operationId r.statusCode ++ arg ++ " =>\n" ++
+    indentLeanText "  " branch ++
+    (if doc.operations.any fun other => other.responses.any fun status =>
+      status.failureCondition.isNone && (other.operationId != op.operationId || status.statusCode != r.statusCode)
+     then "\n| _ => True" else "")
+
 def operationContractsLean
     (sourceName : String)
     (config : OperationContractRenderConfig)
@@ -3363,24 +3413,48 @@ def operationContractsLean
         let constructor := leanEndpointConstructorName operation.operationId
         let payload := request.namespaceName ++ "." ++
           applicationPayloadTypeName request.requestTypeName operation.operationId
-        let signature := fun type =>
-          renderOpenApiBinders ({ name := "req", typeExpr := type } :: config.binders)
+        let signature := fun arg type =>
+          renderOpenApiBinders ({ name := arg, typeExpr := type } :: config.binders)
+        let localName := if config.httpBodyNamespace.isSome then "payload" else "req"
         let payloadSignature := if shape.fields.isEmpty then renderOpenApiBinders config.binders
-          else signature payload
+          else signature localName payload
         let payloadArg := if shape.fields.isEmpty then "" else " payload"
-        let reqArg := if shape.fields.isEmpty then "" else " req"
+        let reqArg := if shape.fields.isEmpty then "" else " " ++ localName
         let arguments := String.join (config.binders.map fun binder => " " ++ binder.name)
-        let reserved := "req" :: "request" :: config.binders.map (·.name)
+        let reserved := ["req", "request", localName] ++ config.binders.map (·.name) ++
+          (if (config.credentialLocals operation localName).isEmpty then [] else ["credential"]) ++
+          (if config.httpBodyNamespace.isSome then ["out"] else [])
+        let httpLocals := match config.httpBodyNamespace with
+          | none => ""
+          | some ns =>
+            let (bodyType, body) := match operation.requestSchemaName with
+              | none => ("Unit", "()")
+              | some schema =>
+                (ns ++ "." ++ operationRequestBodyTypeName operation.operationId,
+                  document.wireRequestBodyLiteral schema localName)
+            "  let req : Std.Http.Request " ++ bodyType ++
+              " := { line := payload.pddRequestHead, body := " ++ body ++ " }\n" ++
+              "  let out := res.line.status\n"
         let parameters := operation.parameters.filterMap fun parameter => do
           let field := document.generatedField "field" parameter.sourceName
             parameter.schema parameter.required
           guard (!reserved.contains field.leanName && shape.fields.any (·.name == field.leanName))
-          return "  let " ++ field.leanName ++ " := req." ++ field.leanName ++ "\n"
-        pure <|
-          "def " ++ name ++ "\n  " ++ payloadSignature ++ " : Prop :=\n" ++
+          return "  let " ++ field.leanName ++ " := " ++ localName ++ "." ++ field.leanName ++ "\n"
+        let locals :=
           "  let request := " ++ requestType ++ "." ++ constructor ++ reqArg ++ "\n" ++ String.join parameters ++
-          indentLeanText "  " statement ++ "\n\n" ++
-          "def " ++ name ++ ".onRequest\n  " ++ signature requestType ++ " : Prop :=\n" ++
+          httpLocals ++ config.credentialLocals operation localName
+        let define := fun id claim =>
+          "def " ++ id ++ "\n  " ++ payloadSignature ++ " : Prop :=\n" ++ locals ++
+            indentLeanText "  " claim ++ "\n\n"
+        let properties ← match config.replyConstructor? with
+          | none => pure []
+          | some ctor => do
+            let some ns := config.httpBodyNamespace | throw "typed properties require the HTTP body namespace"
+            ((config.propertyNames operation).zip (wireProperties operation)).mapM fun (id, r, p, _) => do
+              pure (define id (← document.replyPropertyLean operation ns reserved ctor r p))
+        pure <|
+          define name statement ++ String.join properties ++
+          "def " ++ name ++ ".onRequest\n  " ++ signature "req" requestType ++ " : Prop :=\n" ++
           "  match req with\n  | ." ++ constructor ++ payloadArg ++ " => " ++ name ++
           payloadArg ++ arguments ++ unmatched ++ "\n\n"
     | none, none => pure ""
@@ -3983,5 +4057,43 @@ def applicationResponseLean
     renderApplicationResponseStatusProjection config payloads ++
     endpointProjection ++ statusOnlyConstructor ++ issuesCredential ++
     "end " ++ config.namespaceName ++ "\n"
+
+/-- A result carries the operation, status and exactly the payload of that
+    response. Transport failures are handled by the separate failure policy. -/
+def Document.typedReplies (doc : Document) : List (Operation × Response × String) :=
+  doc.operations.flatMap fun op => op.responses.filterMap fun r => do
+    guard r.failureCondition.isNone
+    return (op, r, automaticApplicationResponseConstructorName op.operationId r.statusCode)
+
+def Document.replyLean (doc : Document) : String :=
+  let entries := doc.typedReplies
+  let project := fun (name type : String) (value : Operation → Response → String) =>
+    "def Reply." ++ name ++ " : Reply → " ++ type ++ "\n" ++
+    String.join (entries.map fun (op, r, ctor) =>
+      "  | ." ++ ctor ++ (if r.schemaName.isSome then " _" else "") ++ " => " ++ value op r ++ "\n") ++ "\n"
+  "inductive Reply where\n" ++
+    String.join (entries.map fun (op, r, ctor) =>
+      "  | " ++ ctor ++ (if r.schemaName.isSome then " (body : " ++
+        operationResponseStatusBodyTypeName op.operationId r.statusText ++ ")" else "") ++ "\n") ++ "\n" ++
+    project "status" "Std.Http.Status" (fun _ r => (automaticApplicationResponseStatusCase r.statusCode).httpStatusExpr) ++
+    project "endpoint" "EndpointId" (fun op _ => "." ++ leanEndpointConstructorName op.operationId) ++
+    "instance : PddHttp.HasStatus Reply := ⟨Reply.status⟩\n\n" ++
+    "def encodeReply (r : Reply) : Std.Http.Response (Option Reply) :=\n" ++
+    "  { line := { status := r.status }, body := some r }\n\n" ++
+    "def emptyReply (s : Std.Http.Status) : Std.Http.Response (Option Reply) :=\n" ++
+    "  { line := { status := s }, body := none }\n\n"
+
+/-- Require the actual bytes to encode the exact value seen by the contract.
+    Call the generated serializer directly, independently of runtime routing. -/
+def Document.replyWireLean (doc : Document) (ns : String) : String :=
+  "namespace " ++ ns ++ "\n" ++
+    "def replyBytes : Properties.Reply → Except String ByteArray\n" ++
+    String.join (doc.typedReplies.map fun (op, r, ctor) =>
+      "  | ." ++ ctor ++ (if r.schemaName.isSome then
+        " body => PddHttpProfile.Json.ResponseBody.toBytes <$> HttpServer." ++
+        sanitizeOpenApiName op.operationId ++ "Response" ++ r.statusText ++ "Serialize body"
+        else " => .ok ByteArray.empty") ++ "\n") ++
+    "instance : PddHttp.ResponseView Properties.Reply Properties.Reply where\n" ++
+    "  expose := id\n  wire reply bytes := replyBytes reply = .ok bytes\nend " ++ ns ++ "\n"
 
 end PddHttpProfile.OpenApi.Model

@@ -12,11 +12,13 @@ TODO の履歴、DB、認証設定は不要です。Lean のバージョンを
 
 ## 準備
 
-Git、elan、Lean 4.31.0 と Lake を使います。コマンド例は PowerShell 7 です。
+Git、elan、Lean 4.31.0 と Lake、64 ビット向けの C コンパイラを使います。コマンド例は PowerShell 7 です。
+現在は HTTP だけでも、YAML パーサーの間接依存 `L4YAML → DocGen4 → leansqlite` のビルドで
+`cc` が呼ばれます。Windows では MSYS2 の `ucrt64/bin` または `mingw64/bin` を `usr/bin` より先に PATH に入れます。
 作業用の親ディレクトリで次を実行します。すでに `pdd` がある場合は clone を省略できます。
 
 ```powershell
-git clone https://github.com/White-Green/pdd-toolkit.git pdd
+git clone https://github.com/White-Green/prover-driven-toolkit.git pdd
 Set-Location pdd/pdd-http
 lake --version
 Set-Location ../..
@@ -38,8 +40,19 @@ require pdd_http from "../pdd/pdd-http"
 これで `PddHttpProfile` と `PddCore` のモジュールをインポートできます。
 OpenAPI 生成と証明検査を使うには、アプリ側に何を生成・検査するかの設定も必要です。
 既存のプロジェクトなら [Lake の設定例](../pdd-http/templates/http/lakefile.lean) の
-`lean_lib`、2つの `lean_exe`、スクリプトを取り込み、`App`、`api`、`tests` を追加してください。
+`lean_lib`、2つの `lean_exe`、テスト用スクリプトを取り込み、`App`、`api`、`tests` を追加してください。
 既存の同名モジュールや実行ファイルがある場合は、名前と参照先を合わせます。
+
+`lake run pdd.generate` と `lake run pdd.check` は依存先の `pdd_core` が提供し、アプリが登録した
+`PddProjectTool` を起動します。状態・リリース管理用の `lake run pdd.spec` と `lake run pdd.release`
+も同じ仕組みで使えます。アプリへのスクリプトのコピーは不要です。
+
+本文のないステータスだけを返す例では、`OpenApiApplicationConfig.statusOnly` に
+アプリの名前空間、`Op` と `encode` を定義するモジュール、OpenAPI のパスを渡します。
+この設定では操作の `before` は `Unit`、`out` は `Std.Http.Status` です。
+状態を使う操作や独自の応答型には `OpenApiApplicationConfig` の各項目を設定します。
+仕様と実装を別ディレクトリに置く場合は、`ProjectSourcePolicy.additionalLeanRoots` に
+追加の検査対象を指定し、各ファイルの役割を `artifactRoots` に登録します。
 
 空のプロジェクトで設定例をそのまま試すには、`pdd` の親で次を実行します。
 
@@ -83,7 +96,7 @@ lake exe AppHttp 8080
 
 ```powershell
 git init -b main
-git add .gitignore lean-toolchain lakefile.lean lake-manifest.json App api tests
+git add .gitignore .gitattributes lean-toolchain lakefile.lean lake-manifest.json App api tests
 git diff --cached --stat
 git commit -m "Create verified HTTP service"
 ```

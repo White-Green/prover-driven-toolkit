@@ -45,4 +45,17 @@ script tests do
     cmd := "lake"
     args := #["exe", "PddHttpProfileOpenApiTest"]
   }
-  child.wait
+  let code ← child.wait
+  if code != 0 then return code
+  let modules ← IO.Process.spawn {
+    cmd := "lake"
+    args := #["build", "PddHttpProfile.Include", "PddHttpProfile.RecommendedTest", "PddHttpProfile.SharedTest"] }
+  let code ← modules.wait
+  if code != 0 then return code
+  for name in ["Include", "Stateful", "Credentials", "CredentialsStatus", "Typed", "TypedCredentials"] do
+    let child ← IO.Process.spawn {
+      cmd := "lake"
+      args := #["--offline", "env", "lean", "--trust=0", s!"tests/{name}.lean"] }
+    let code ← child.wait
+    if code != 0 then return code
+  return 0

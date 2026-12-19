@@ -7,65 +7,10 @@ namespace App.Tooling
 
 def layout := ApplicationModuleLayout.forRoot "App"
 
-def input : OpenApi.Model.ApplicationRequestRenderConfig where
-  imports := ["App.Generated.EndpointId", "App.Spec"]
-  namespaceName := "App.Generated"
-  requestTypeName := "Input"
-  endpointIdType := some "EndpointId"
-
-def domain : OpenApiDomainGenerationConfig where
-  generatedNamespace := layout.generatedNamespace
-  endpointIdPath := layout.filePath "EndpointId"
-  endpointIdModule := layout.moduleName "EndpointId"
-  applicationRequestPath := layout.filePath "Input"
-  applicationRequest := input
-  domainRequest := input
-  operationContractsPath := layout.filePath "Contracts"
-  operationContractsModule := layout.moduleName "Contracts"
-  operationContracts := {
-    imports := [layout.moduleName "Input"]
-    binders := [⟨"before", "Unit"⟩, ⟨"out", "Std.Http.Status"⟩] }
-  stateType := "Unit"
-  domainOutputType := "Std.Http.Status"
-  endpointSpecPath := layout.filePath "EndpointSpec"
-  fallbackSpecName := fun id => "App." ++ id ++ "Spec"
-
-def http : OpenApiApplicationConfig where
-  layout := layout
-  sourcePath := "api/openapi.yaml"
-  domainGeneration? := some domain
-  propertyObligations := {
-    imports := [layout.moduleName "EndpointSpec"]
-    namespaceName := "App.Generated.Properties"
-    bodyRenderConfig := { httpRequestType := "(Std.Http.Request (Option App.Generated.Input))"
-                          responseType := "Std.Http.Status" }
-    operationBindingConfig := { generatedNamespace := layout.generatedNamespace
-                                httpRequestExpr := "httpReq", responseExpr := "response" }
-    responseStatusToNatExpr := "response.toCode.toNat"
-    runtimeFailureType := some "String" }
-  server := {
-    imports := [layout.moduleName "OpenApiPropertyObligations"]
-    namespaceName := "App.Generated.HttpServer"
-    openNamespaces := ["App.Generated.Properties"]
-    openApiPropertiesNamespace := "App.Generated.Properties"
-    runtimePropertiesRefinementType := "∀ status, (App.encode status).line.status = status"
-    httpRequestBodyType := "(Option App.Generated.Input)"
-    httpRequestType := "(Std.Http.Request (Option App.Generated.Input))"
-    httpResponseType := "(Std.Http.Response (Option Std.Http.Status))"
-    applicationRequestType := "App.Generated.Input"
-    applicationRequestToHttpRequestBodyExpr := "some"
-    domainResponseType := "Std.Http.Status"
-    releaseType := "Empty"
-    encodeResponseExpr := "App.encode"
-    routeNotFoundResponseExpr := "App.encode .notFound"
-    runtimeFailureType := "String"
-    failureResponseFromStatusExpr := "App.encode"
-    applicationFailureFromMessageExpr := "id"
-    unexpectedFailureFromMessageExpr := "id"
-    runtimeFailureMessageExpr := "id"
-    effectType := "App.Op" }
-  runtimeTargets := [RuntimeTarget.generated layout "http" "AppHttp" "HttpMain"
-    (layout.moduleName "Verified") "App.serve"]
+def http : OpenApiApplicationConfig :=
+  { OpenApiApplicationConfig.statusOnly "App" "App.Spec" with
+    runtimeTargets := [RuntimeTarget.generated layout "http" "AppHttp" "HttpMain"
+      (layout.moduleName "Verified") "App.serve"] }
 
 -- The policy also checks imports reached through the generated HTTP modules.
 def httpImports := ["Std.Http", "Lean.Data.Json.FromToJson", "PddCore.Application",

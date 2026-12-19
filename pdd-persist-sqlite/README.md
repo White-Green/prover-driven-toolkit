@@ -8,6 +8,23 @@ to the classified `PddPersist.Failure` channel. The native connection stays
 inside the interpreter. [The SQLite runtime](../sqlite-formal/SQLiteFormal/Runtime.lean)
 evaluates the program, commits a successful result and rolls back an abort.
 
+## Serving with a configured store
+
+Import `PddPersistSQLite.Driver` in a reviewed configuration to include
+`PddPersistSQLite.driver` without importing the native interpreter. In the
+entrypoint import `PddPersistSQLite.Setup`. For a driver at the head of
+`storage.drivers`, and a server that takes a handler followed by command-line
+arguments, the entrypoint can be
+
+```lean
+def main := (PddPersistSQLite.setup (cfg := storage) (.head _) "app.sqlite3").run serve
+```
+
+The server receives a `PddCore.FallibleEffectHandler
+PddPersistSQLite.Service.Effect PddPersist.Failure` once opening succeeds.
+Pass `Service.Config` after the path to specify SQLite or schema settings.
+Opening a store does not run a schema migration.
+
 ## Writing operations
 
 Use `Service.TransactionProgram.execute` with a bound statement. A statement

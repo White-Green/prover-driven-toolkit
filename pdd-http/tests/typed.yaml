@@ -1,0 +1,62 @@
+openapi: 3.1.0
+info:
+  title: Replies
+  version: '1.0'
+paths:
+  /read:
+    get:
+      operationId: read
+      x-pdd:
+        leanStatement:
+          name: Books.read
+          statement: |
+            out = .ok ∧ req.body = ()
+      responses:
+        '200':
+          description: Book
+          x-pdd:
+            properties:
+              - id: expectedTitle
+                statement: 'res.body.title = "Lean" ∧ httpResp.body = responseBody'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Book'
+        '400': {description: Malformed}
+        '500':
+          description: Internal failure
+          x-pdd:
+            failure:
+              when: 'True'
+  /title:
+    get:
+      operationId: title
+      x-pdd:
+        leanStatement:
+          name: Books.title
+          statement: |
+            out = .ok ∨ out = .noContent
+      responses:
+        '200':
+          description: Title
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/Title'
+        '204': {description: No current book}
+        '400': {description: Malformed}
+        '500':
+          description: Internal failure
+          x-pdd:
+            failure:
+              when: 'True'
+components:
+  schemas:
+    Book:
+      type: object
+      required: [title]
+      properties:
+        title:
+          type: string
+    Title:
+      type: string

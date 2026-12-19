@@ -38,6 +38,10 @@ lean_exe PddCi where
   root := `PddCore.CiMain
   supportInterpreter := System.Platform.isWindows
 
+lean_exe pdd.ci where
+  root := `PddCore.CiAlias
+  supportInterpreter := System.Platform.isWindows
+
 lean_exe PddCiTest where
   root := `tests.Ci
   supportInterpreter := System.Platform.isWindows
@@ -48,6 +52,10 @@ lean_exe PddReleasePreparationTest where
 
 lean_exe PddPrepareWorkflowTest where
   root := `tests.PrepareWorkflow
+  supportInterpreter := System.Platform.isWindows
+
+lean_exe PddStateLayoutTest where
+  root := `tests.StateLayout
   supportInterpreter := System.Platform.isWindows
 
 lean_exe PddCoreUpdateArchiveTest where
@@ -85,6 +93,30 @@ lean_exe PddSemanticHistory where
 def runProcess (cmd : String) (args : Array String) : ScriptM UInt32 := do
   let child <- IO.Process.spawn { cmd := cmd, args := args }
   child.wait
+
+/-- A consuming package only needs to declare its configured PddProjectTool.
+    Resolve it in the application, never in another workspace dependency. -/
+private def projectCommand (command : String) (args : List String) : ScriptM UInt32 := do
+  let ws ← getWorkspace
+  unless (ws.root.findLeanExe? `PddProjectTool).isSome do
+    error "Declare lean_exe PddProjectTool in the application lakefile"
+  runProcess ws.lakeEnv.lake.lake.toString
+    (#["exe", s!"{ws.root.baseName}/PddProjectTool", command] ++ args.toArray)
+
+script pdd.generate args do projectCommand "generate" args
+
+script pdd.check args do
+  let fresh ← projectCommand "generate" ["--check"]
+  if fresh != 0 then return fresh
+  projectCommand "check" args
+
+private def historyCommand (family : String) (args : List String) : ScriptM UInt32 := do
+  let ws ← getWorkspace
+  runProcess ws.lakeEnv.lake.lake.toString
+    (#["exe", "pdd_core/PddHistoryTool", family] ++ args.toArray)
+
+script pdd.spec args do historyCommand "spec" args
+script pdd.release args do historyCommand "release" args
 
 /-- Recheck the current source with its built module's transitive import
     artifacts. This also works when nested launches lose the outer LEAN_PATH. -/
@@ -199,6 +231,8 @@ script updateArchive args do
 script tests do
   let ci ← runProcess "lake" #["exe", "PddCiTest"]
   if ci != 0 then return ci
+  let state ← runProcess "lake" #["exe", "PddStateLayoutTest"]
+  if state != 0 then return state
   let preparation ← runProcess "lake" #["exe", "PddReleasePreparationTest"]
   if preparation != 0 then return preparation
   let workflow ← runProcess "lake" #["exe", "PddPrepareWorkflowTest"]

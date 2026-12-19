@@ -22,6 +22,8 @@ structure OpenApiDomainGenerationConfig where
   domainOutputType : String
   /-- Optional `DomainOutput -> EndpointId` projection enforced by every branch. -/
   outputEndpointExpr : Option String := none
+  /-- A mandatory condition, independent of the operation's handwritten formula. -/
+  credentialRequirement : OpenApi.Model.Operation → Option String := fun _ => none
   openNamespaces : List String := []
   fallbackSpecName : String -> String
 
@@ -43,6 +45,10 @@ def OpenApiDomainGenerationConfig.endpointSpecLean
     (config : OpenApiDomainGenerationConfig)
     (document : OpenApi.Model.Document)
     (nullary : List String) : String :=
+  let extra := config.operationContracts.binders.drop 2
+  let args := String.join (extra.map fun b => " " ++ b.name)
+  let patterns := String.join (extra.map fun b => ", " ++ b.name)
+  let types := String.join (extra.map fun b => b.typeExpr ++ " ->\n    ")
   "import " ++ config.endpointIdModule ++ "\nimport " ++
     config.operationContractsModule ++ "\n\nnamespace " ++
     config.generatedNamespace ++ "\n\n" ++
@@ -52,20 +58,26 @@ def OpenApiDomainGenerationConfig.endpointSpecLean
     "def " ++ config.endpointSpecName ++ "\n  : " ++
     config.domainRequest.namespaceName ++ "." ++ config.domainRequest.requestTypeName ++
     " ->\n    " ++ config.stateType ++
-    " ->\n    " ++ config.domainOutputType ++ " ->\n    Prop\n" ++
+    " ->\n    " ++ config.domainOutputType ++ " ->\n    " ++ types ++ "Prop\n" ++
     String.join (document.operations.map fun operation =>
       let constructor :=
         OpenApi.leanEndpointConstructorName operation.operationId
       let payload := if nullary.contains operation.operationId then "" else " payload"
-      let operationSpec :=
-        config.endpointSpecFor operation ++ payload ++ " before out"
+      let applyContract := fun name => name ++ payload ++ " before out" ++ args
+      let operationSpec := String.intercalate " ∧\n      "
+        ((config.endpointSpecFor operation :: config.operationContracts.propertyNames operation).map applyContract)
       let branchSpec :=
         match config.outputEndpointExpr with
         | none => operationSpec
         | some projection =>
             "(" ++ projection ++ ") out = ." ++ constructor ++
               " ∧\n      " ++ operationSpec
-      "  | ." ++ constructor ++ payload ++ ", before, out => " ++ branchSpec ++ "\n") ++
+      let branchSpec := if config.operationContracts.replyConstructor?.isSome then
+          "out.line.status = out.body.status ∧\n      " ++ branchSpec else branchSpec
+      let required := match config.credentialRequirement operation with
+        | none => branchSpec
+        | some guard => guard ++ " ∧\n      (" ++ branchSpec ++ ")"
+      "  | ." ++ constructor ++ payload ++ ", before, out" ++ patterns ++ " => " ++ required ++ "\n") ++
     "\nend " ++ config.generatedNamespace ++ "\n"
 
 def OpenApiDomainGenerationConfig.generatedFiles
@@ -122,10 +134,9 @@ def OpenApiAdapterConfig.readDocument
   let source ← config.readSource
   OpenApi.Model.read config.sourceName source
 
-def OpenApiAdapterConfig.generatedFiles
-    (config : OpenApiAdapterConfig)
+def OpenApiAdapterConfig.renderFiles
+    (config : OpenApiAdapterConfig) (doc : OpenApi.Model.Document)
     : IO (List PddCore.GeneratedFile) := do
-  let doc ← config.readDocument
   match (do
       let derived := match config.domainGeneration? with
         | some domain => domain.applicationRequest.bodyAssignments doc
@@ -154,6 +165,8 @@ def OpenApiAdapterConfig.generatedFiles
           { wire with nullaryOperations := nullary } }
       let properties ← OpenApi.Model.openApiPropertyObligationsLean
         config.sourceName propertyConfig doc wireModule
+        (config.domainGeneration?.any fun (d : OpenApiDomainGenerationConfig) =>
+          d.operationContracts.replyConstructor?.isSome)
       let domain ←
         match config.domainGeneration? with
         | none => pure []
@@ -168,6 +181,10 @@ def OpenApiAdapterConfig.generatedFiles
       IO.eprintln message
       throw <| IO.userError
         s!"OpenAPI adapter {config.id} cannot generate all requested artifacts"
+
+def OpenApiAdapterConfig.generatedFiles
+    (config : OpenApiAdapterConfig) : IO (List PddCore.GeneratedFile) := do
+  config.renderFiles (← config.readDocument)
 
 def OpenApiAdapterConfig.init (config : OpenApiAdapterConfig) : IO Unit := do
   IO.FS.createDirAll config.generatedDirectory
@@ -264,5 +281,182 @@ def OpenApiApplicationConfig.adapterConfig
     contractImports := config.contractImports
     verifiedImports := config.verifiedImports
     verifiedBindings := config.certificateBindings }
+
+/-- Conventions for a stateless API returning a status with an empty body.
+    The reviewed types module supplies `<app>.Op` and `<app>.encode`.
+    Applications still choose their correctness claim, runtime and trust policy. -/
+def OpenApiApplicationConfig.statusOnly (app typesModule : String)
+    (sourcePath : System.FilePath := "api/openapi.yaml") : OpenApiApplicationConfig :=
+  let layout := PddCore.ApplicationModuleLayout.forRoot app
+  let input : OpenApi.Model.ApplicationRequestRenderConfig := {
+    imports := [layout.moduleName "EndpointId", typesModule]
+    namespaceName := layout.generatedNamespace
+    requestTypeName := "Input"
+    endpointIdType := some "EndpointId" }
+  let domain : OpenApiDomainGenerationConfig := {
+    generatedNamespace := layout.generatedNamespace
+    endpointIdPath := layout.filePath "EndpointId"
+    endpointIdModule := layout.moduleName "EndpointId"
+    applicationRequestPath := layout.filePath "Input"
+    applicationRequest := input
+    domainRequest := input
+    operationContractsPath := layout.filePath "Contracts"
+    operationContractsModule := layout.moduleName "Contracts"
+    operationContracts := {
+      imports := [layout.moduleName "Input"]
+      binders := [⟨"before", "Unit"⟩, ⟨"out", "Std.Http.Status"⟩] }
+    stateType := "Unit"
+    domainOutputType := "Std.Http.Status"
+    endpointSpecPath := layout.filePath "EndpointSpec"
+    fallbackSpecName := fun id => app ++ "." ++ id ++ "Spec" }
+  let body := "(Option " ++ layout.moduleName "Input" ++ ")"
+  let request := "(Std.Http.Request " ++ body ++ ")"
+  let properties := layout.moduleName "Properties"
+  let encode := app ++ ".encode"
+  { layout, sourcePath
+    domainGeneration? := some domain
+    propertyObligations := {
+      imports := [layout.moduleName "EndpointSpec"]
+      namespaceName := properties
+      bodyRenderConfig := {
+        httpRequestType := request, responseType := "Std.Http.Status"
+        requestPayloadExpr? := some fun id source =>
+          "match " ++ source ++ " with | some (." ++ OpenApi.leanEndpointConstructorName id ++
+            " payload) => some payload | _ => none" }
+      operationBindingConfig := { generatedNamespace := layout.generatedNamespace
+                                  httpRequestExpr := "httpReq", responseExpr := "response" }
+      responseStatusToNatExpr := "response.toCode.toNat"
+      runtimeFailureType := some "String" }
+    server := {
+      imports := [layout.moduleName "OpenApiPropertyObligations"]
+      namespaceName := layout.moduleName "HttpServer"
+      openNamespaces := [properties]
+      openApiPropertiesNamespace := properties
+      runtimePropertiesRefinementType := "∀ status, (" ++ encode ++ " status).line.status = status"
+      httpRequestBodyType := body
+      httpRequestType := request
+      httpResponseType := "(Std.Http.Response (Option Std.Http.Status))"
+      applicationRequestType := layout.moduleName "Input"
+      applicationRequestToHttpRequestBodyExpr := "some"
+      domainResponseType := "Std.Http.Status"
+      releaseType := "Empty"
+      encodeResponseExpr := encode
+      routeNotFoundResponseExpr := encode ++ " .notFound"
+      runtimeFailureType := "String"
+      failureResponseFromStatusExpr := encode
+      applicationFailureFromMessageExpr := "id"
+      unexpectedFailureFromMessageExpr := "id"
+      runtimeFailureMessageExpr := "id"
+      effectType := app ++ ".Op" } }
+
+private def acceptsPresentation (op : OpenApi.Model.Operation) : Bool :=
+  op.security.any fun r => !r.schemes.isEmpty
+
+private def requiresPresentation (op : OpenApi.Model.Operation) : Bool :=
+  !op.security.isEmpty && op.security.all fun r => !r.schemes.isEmpty
+
+/-- Attach the credential selected by the generated HTTP decoder. A single
+    presentation cannot distinguish two schemes using the same carrier.
+    Fail at generation time instead of interpreting YAML order as priority. -/
+def OpenApiApplicationConfig.withCredentials (config : OpenApiApplicationConfig)
+    (doc : OpenApi.Model.Document) (stateful : Bool) : Except String OpenApiApplicationConfig := do
+  unless doc.operations.any acceptsPresentation do return config
+  let some d := config.domainGeneration? | throw "credential extraction requires generated inputs"
+  for op in doc.operations do
+    let mut sources := []
+    for name in op.security.flatMap (·.schemes) do
+      let some (_, scheme) := doc.securitySchemes.find? (·.1 == name)
+        | throw s!"{op.operationId}: unknown security scheme {name}"
+      let source := match scheme with
+        | .httpBearer _ => "Bearer"
+        | .httpBasic => "Basic"
+        | .apiKeyCookie cookie => "cookie " ++ cookie
+      if sources.contains source then
+        throw s!"{op.operationId}: ambiguous security alternatives for {source}"
+      sources := source :: sources
+    if requiresPresentation op && !op.responses.any (fun r => r.statusCode == 401 || r.statusCode == 403) then
+      throw s!"{op.operationId}: required credentials need a 401 or 403 response"
+  let request := d.applicationRequest.requestTypeName
+  let input := { d.applicationRequest with
+    authenticationPredicate := some (request ++ ".requiresCredential")
+    extraFields := d.applicationRequest.extraFields ++
+      [{name := "pddCredential", typeExpr := "PddHttpProfile.Credential.Presentation",
+        defaultExpr := some ".absent", condition := .acceptsCredential,
+        fromHttpCredential := some "id", getterName := some (request ++ ".credential")}] }
+  let status := if d.operationContracts.httpBodyNamespace.isSome then "out.line.status" else "out"
+  let unchanged := if stateful then " (after = before ∧ context.events = [])" else ""
+  let contracts := { d.operationContracts with
+    credentialLocals := fun op localName =>
+      if acceptsPresentation op then "  let credential := " ++ localName ++ ".pddCredential\n" else "" }
+  let domain := { d with
+    applicationRequest := input
+    domainRequest := input
+    operationContracts := contracts
+    credentialRequirement := fun op =>
+      if requiresPresentation op then
+        some ("PddHttp.RequiresCredential payload.pddCredential " ++ status ++ unchanged)
+      else none }
+  return { config with
+    domainGeneration? := some domain
+    server := { config.server with security? := some {} } }
+
+/-- Stateful specifications see exactly the request head supplied by the HTTP
+    decoder, the typed body, and the surface transition of this invocation. -/
+def OpenApiApplicationConfig.withTransitions (config : OpenApiApplicationConfig)
+    (surface context : String) : OpenApiApplicationConfig :=
+  { config with domainGeneration? := config.domainGeneration?.map fun d =>
+      let input := { d.applicationRequest with
+        requestDeriving := ""
+        extraFields := d.applicationRequest.extraFields ++
+          [{name := "pddRequestHead", typeExpr := "Std.Http.Request.Head", fromRequestHead := true}] }
+      let response := "Std.Http.Response Unit"
+      { d with
+        applicationRequest := input
+        domainRequest := input
+        stateType := surface
+        domainOutputType := response
+        operationContracts := { d.operationContracts with
+          httpBodyNamespace := some config.propertyObligations.namespaceName
+          binders := [⟨"before", surface⟩, ⟨"res", response⟩, ⟨"after", surface⟩, ⟨"context", context⟩] } } }
+
+/-- The include command uses one tagged response for the proof and server.
+    Only the status-specific branch may project a schema payload. -/
+def OpenApiApplicationConfig.withTypedResponses (config : OpenApiApplicationConfig)
+    (doc : OpenApi.Model.Document) (stateful : Bool) : OpenApiApplicationConfig :=
+  let config := if stateful then config else config.withTransitions "Unit" "Unit"
+  let props := config.propertyObligations
+  let reply := props.namespaceName ++ ".Reply"
+  let encode := props.namespaceName ++ ".encodeReply"
+  let empty := props.namespaceName ++ ".emptyReply"
+  let fallback := if doc.typedReplies.length > 1 then " | _ => none" else ""
+  let payload := fun id code source =>
+    "match " ++ source ++ " with | ." ++ OpenApi.Model.automaticApplicationResponseConstructorName id code ++
+      " body => some body" ++ fallback
+  let response := "Std.Http.Response " ++ reply
+  let domain := config.domainGeneration?.map fun d =>
+    let extra := if stateful then d.operationContracts.binders.drop 2 else []
+    { d with
+      domainOutputType := response
+      outputEndpointExpr := some ("fun (r : " ++ response ++ ") => r.body.endpoint")
+      operationContracts := { d.operationContracts with
+        replyConstructor? := some OpenApi.Model.automaticApplicationResponseConstructorName
+        binders := [⟨"before", d.stateType⟩, ⟨"res", response⟩] ++ extra } }
+  { config with
+    domainGeneration? := domain
+    propertyObligations := { props with
+      replyDeclarations := doc.replyLean
+      responseStatusToNatExpr := "response.status.toCode.toNat"
+      bodyRenderConfig := { props.bodyRenderConfig with
+        responseType := reply
+        responsePayloadExpr? := some payload } }
+    server := { config.server with
+      runtimePropertiesRefinementType := "∀ response, (" ++ encode ++
+        " response).line.status = PddHttp.httpStatus response"
+      domainResponseType := reply
+      httpResponseType := "(Std.Http.Response (Option " ++ reply ++ "))"
+      responsePayloadExpr? := some payload
+      encodeResponseExpr := encode
+      routeNotFoundResponseExpr := empty ++ " .notFound"
+      failureResponseFromStatusExpr := empty } }
 
 end PddHttpProfile

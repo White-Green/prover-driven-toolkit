@@ -3,6 +3,7 @@ import PddCore.Archive.Args
 import PddCore.Archive.Commit
 import PddCore.Archive.Cleanup
 import PddCore.StateHistory.Manifest
+import PddCore.StateHistory.Editable
 
 namespace PddCore.StateHistory
 
@@ -98,7 +99,7 @@ private def ensureNoDraft (exceptId : Option String := none) : IO Unit := do
       ensure (← (entry.path / "node.json").pathExists) s!"unsealed state directory {entry.path}"
 
 private def previous : IO (List Node) := do
-  if ← (FilePath.mk "state/head.json").pathExists then readChain "." else return []
+  if ← (← checkedPath "." ((← stateRoot ".") ++ "/head.json")).pathExists then readChain "." else return []
 
 private def reportAliases (previous current : List String) : IO Unit := do
   let added := current.filter (!previous.contains ·)
@@ -128,6 +129,7 @@ private def draftFiles (cfg : Config) (parent : Option Node) (id : String)
 private def next (chosen : Option String) : IO Unit := do
   let cfg ← readConfig "."
   let parent := (← previous).getLast?
+  if (← stateRoot ".") == "State" then return ← Editable.next cfg parent chosen
   let draft ← checkedPath "." "state/draft.json"
   let record ← if ← draft.pathExists then some <$> loadJson draft else pure none
   let mut pending := []
@@ -172,15 +174,16 @@ private def sealNode (chosen : Option String) : IO Unit := do
   let cfg ← readConfig "."
   let chain ← previous
   let parent := chain.getLast?.map Node.head
-  let draftPath := FilePath.mk "state/draft.json"
+  let dir ← stateRoot "."
+  let draftPath ← checkedPath "." (dir ++ "/draft.json")
   let draft ← if ← draftPath.pathExists then some <$> loadJson draftPath else pure none
   let id ← match chosen, draft with
-    | some id, _ => pure id
+    | some id, _ => pure (nodeId dir id)
     | none, some d => asString (← field d "node")
     | none, none => match parent with
       | some p => pure p.node
       | none => throw <| IO.userError "use spec next or seal --node NAME"
-  identifier id
+  checkId dir id
   let headMatches := parent.any (·.node == id)
   if let some d := draft then
     ensure ((← asString (← field d "node")) == id &&
@@ -188,14 +191,20 @@ private def sealNode (chosen : Option String) : IO Unit := do
       "draft belongs to another parent or node; reconcile the parent migration first"
     if let .ok aliases := d.getObjValAs? (List String) "aliases" then
       reportAliases aliases cfg.aliases
-  unless headMatches do normalizeDraft "." id
+  if dir == "State" then
+    if headMatches then
+      Editable.checkCurrent chain.getLast!
+    else
+      ensure (parent.isNone || draft.isSome) "run pdd.spec next before changing a sealed state"
+      Editable.prepare id parent
+  else unless headMatches do normalizeDraft "." id
   let node ← if headMatches then pure chain.getLast! else capture "." id parent
   let path := manifestPath id
   if ← (FilePath.mk path).pathExists then
     ensure ((← IO.FS.readBinFile path) == jsonBytes (toJson node)) "cannot overwrite a sealed state node"
   audit "." (if headMatches then chain else chain ++ [node]) false
   writeGeneratedFiles [(path, jsonString (toJson node)),
-    (leanPath cfg.currentModule, aliasSource cfg node), ("state/head.json", jsonString (toJson node.head))]
+    (leanPath cfg.currentModule, aliasSource cfg node), (dir ++ "/head.json", jsonString (toJson node.head))]
   if draft.isSome then IO.FS.removeFile draftPath
 
 private def projectTool (registration : Json) : IO (Option String) := do
@@ -213,13 +222,14 @@ private def compareBase (chain : List Node) (base : String) (tool : Option Strin
     let previous ← projectTool (← readJson (← Commit.blob root (sha ++ ":release.config.json")))
     ensure (previous.isNone || previous == tool)
       "cannot detach the registered specification generator on a specification PR"
-  let paths := ((← Commit.git root #["ls-tree", "-r", "--name-only", "-z", sha, "--", "state"]).splitOn "\x00").filter (!·.isEmpty)
+  let dir ← stateRoot "."
+  let paths := ((← Commit.git root #["ls-tree", "-r", "--name-only", "-z", sha, "--", "state", "State"]).splitOn "\x00").filter (!·.isEmpty)
   if paths.isEmpty then return
-  ensure (paths.contains "state/head.json") "base contains an incomplete state history"
-  let data ← Commit.git root #["show", sha ++ ":state/head.json"]
+  ensure (paths.contains (dir ++ "/head.json")) "base contains an incomplete or different state history"
+  let data ← Commit.git root #["show", sha ++ ":" ++ dir ++ "/head.json"]
   let baseHead : Head ← IO.ofExcept <| (Json.parse data).bind fromJson?
   ensure (chain.any (·.head == baseHead)) "sealed history does not descend from the base state head"
-  let baseCfg : Config ← IO.ofExcept <| (Json.parse (← Commit.git root #["show", sha ++ ":state/config.json"])).bind fromJson?
+  let baseCfg : Config ← IO.ofExcept <| (Json.parse (← Commit.git root #["show", sha ++ ":" ++ dir ++ "/config.json"])).bind fromJson?
   let cfg ← readConfig "."
   reportAliases baseCfg.aliases cfg.aliases
   ensure (cfg.extendsBindings baseCfg) "cannot detach previously registered specification bindings"
@@ -240,12 +250,16 @@ private def check (base : Option String) : IO Unit := do
   let chain ← readChain "."
   let cfg ← readConfig "."
   let current := chain.getLast!
-  ensureNoDraft
-  let ids := chain.map (·.node)
-  for entry in ← readEntries "state" do
-    if (← entry.path.symlinkMetadata).type == .dir then
-      ensure (ids.contains entry.fileName) s!"orphan state node {entry.fileName}"
-  ensure (!(← (FilePath.mk "state/draft.json").pathExists)) "unsealed state draft"
+  let dir ← stateRoot "."
+  ensure (!(← (← checkedPath "." (dir ++ "/draft.json")).pathExists)) "unsealed state draft"
+  if dir == "State" then
+    Editable.checkLayout chain
+  else
+    ensureNoDraft
+    let ids := chain.map (·.node)
+    for entry in ← readEntries "state" do
+      if (← entry.path.symlinkMetadata).type == .dir then
+        ensure (ids.contains entry.fileName) s!"orphan state node {entry.fileName}"
   ensure ((← IO.FS.readBinFile (← checkedPath "." (leanPath cfg.currentModule))) ==
     (aliasSource cfg current).toUTF8) "generated state alias does not agree with the head"
   let registration ← checkedPath "." "release.config.json"

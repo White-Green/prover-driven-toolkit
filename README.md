@@ -1,4 +1,4 @@
-# pdd-toolkit
+# prover-driven-toolkit
 
 **[日本語の開発ガイド](docs/README.md)** · [新規作成](docs/getting-started.md) · [SQLite での保存](docs/sqlite-quickstart.md) · [永続化の実装](docs/persistence.md) · [状態の版管理](docs/history.md) · [仕様変更](docs/changes.md) · [リリース](docs/releases.md) · [CI](docs/ci.md)
 

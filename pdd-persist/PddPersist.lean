@@ -1,4 +1,7 @@
 import PddPersist.Failure
+import PddPersist.Config
+import PddPersist.Setup
+import PddPersist.Migrate
 import PddPersist.Program
 import PddPersist.History
 import PddPersist.Backend
@@ -9,6 +12,7 @@ import PddPersist.Total
 import PddPersist.Projection
 import PddPersist.Durability
 import PddPersist.Deployment
+import PddPersist.Rolling
 import PddPersist.DeploymentProtocol
 import PddPersist.Evolution
 import PddPersist.Maintenance

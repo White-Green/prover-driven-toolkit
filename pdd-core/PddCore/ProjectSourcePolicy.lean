@@ -71,6 +71,8 @@ structure ClassifiedLeanFile where
 
 structure ProjectSourcePolicy where
   leanRoot : System.FilePath
+  /-- Additional source directories share the same ownership and import checks. -/
+  additionalLeanRoots : List System.FilePath := []
   standaloneLeanFiles : List System.FilePath := []
   artifactRoots : List ArtifactRoot
   externalImports : List ExternalImportPolicy
@@ -111,9 +113,16 @@ def ExternalImportPolicy.allows
 
 def ProjectSourcePolicy.discoverLeanFiles
     (policy : ProjectSourcePolicy) : IO (Bool × List String) := do
-  let discovered ← collectLeanFiles policy.leanRoot
   let mut ok := true
-  let mut files := discovered
+  let mut files : List String := []
+  for root in policy.leanRoot :: policy.additionalLeanRoots do
+    if !(← validateProjectPath root) then
+      ok := false
+    else if !(← root.isDir) then
+      IO.println s!"policy violation: missing Lean source directory {root}"
+      ok := false
+    else
+      files := files ++ (← collectLeanFiles root)
   for path in policy.standaloneLeanFiles do
     let normalized := normalizePath path
     if !(← path.pathExists) then
@@ -124,7 +133,7 @@ def ProjectSourcePolicy.discoverLeanFiles
       ok := false
     else
       files := files ++ [normalized]
-  let unique ← checkNoDuplicateStrings "discovered project Lean files" files true
+  let unique ← checkNoDuplicateStrings "discovered project Lean files" (files.map pathIdentity) true
   pure (ok && unique, files)
 
 def ProjectSourcePolicy.classifyLeanFiles

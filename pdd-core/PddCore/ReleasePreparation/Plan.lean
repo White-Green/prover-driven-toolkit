@@ -74,6 +74,9 @@ structure Rollover where
   /-- Public storage contract implemented by this edition. Its successor
       imports this declaration through the generated predecessor facade. -/
   storage : Option Entry := none
+  /-- Protected HTTP service binding (generated contract and actual handler).
+      Omit for releases without HTTP endpoints. -/
+  service : Option Entry := none
 deriving FromJson, ToJson
 
 structure Config where
@@ -104,13 +107,19 @@ def readConfig (root : FilePath) : IO Config := do
     ensure (r.incomingKey != r.outgoingKey) "The two rolling admission keys must be distinct"
     ensure (cfg.edition.isSome && cfg.binding.drivers.contains r.driver)
       "A rolling predecessor must bind a registered deployment driver in the release edition"
-    if let some storage := r.storage then
-      discard <| leanName storage.module
-      discard <| leanName storage.name
-      let owns := fun (m : String) => storage.module == m || storage.module.startsWith (m ++ ".")
-      ensure (cfg.edition.any (fun ec => ec.localRoots.any owns) && storage.module != r.module &&
+    ensure (!cfg.editableModules.any (fun m =>
+        [r.module, r.module ++ ".Archives"].any (fun name => name == m || name.startsWith (m ++ "."))))
+      "The generated predecessor facade and archive references must be protected"
+    if r.service.isSome then
+      ensure (r.storage.isSome && r.continuity.isSome)
+        "A registered rolling HTTP service requires a storage contract and execution model"
+    for published in r.storage.toList ++ r.service.toList do
+      discard <| leanName published.module
+      discard <| leanName published.name
+      let owns := fun (m : String) => published.module == m || published.module.startsWith (m ++ ".")
+      ensure (cfg.edition.any (fun ec => ec.localRoots.any owns) && published.module != r.module &&
         !cfg.editableModules.any owns)
-        "The published storage contract must belong to a protected module in this edition"
+        "The published storage contract or service must belong to a protected module in this edition"
     if cfg.binding.route.any (·.input.isSome) then
       ensure r.continuity.isSome "A persistent deployment must register its execution history and hand-off proof"
     if let some h := r.continuity then
@@ -138,8 +147,9 @@ def readConfig (root : FilePath) : IO Config := do
   ensure (!(cfg.editableModules.any fun m => cfg.binding.target.module == m ||
       cfg.binding.target.module.startsWith (m ++ ".")))
     "The target surface observation must be registered in a protected specification or composition module"
-  ensure (cfg.specInputs.contains "state" && !cfg.binding.drivers.isEmpty)
-    "Release inputs must include state/ and register the shipped drivers"
+  let stateDir ← StateHistory.stateRoot root
+  ensure (cfg.specInputs.contains stateDir && !cfg.binding.drivers.isEmpty)
+    s!"Release inputs must include {stateDir}/ and register the shipped drivers"
   discard <| leanName cfg.relationModule
   for name in cfg.specInputs do
     discard <| Update.checkedPath name
@@ -159,27 +169,33 @@ def migrationPath (nodes : List Node) (source : Head) : IO (List Node) := do
   ensure (!path.isEmpty) s!"Approved state is not descended from {source.node} ({source.sha256})"
   return path
 
+def relationImports (source : Node) (edges : List Node) : List String :=
+  (declPrefix source.node ++ ".State") :: edges.map (fun n => declPrefix n.node ++ ".FromParent")
+
 /-- Only intermediate logical values are existential. No intermediate binary
     or database is required. A release with the same head gets equality. -/
-def relationText (mod : String) (source : Node) (edges : List Node) : String := Id.run do
-  let imports := (declPrefix source.node ++ ".State") :: edges.map (fun n => declPrefix n.node ++ ".FromParent")
+def relationDefinition (source : Node) (edges : List Node) (qualifier := "") : String := Id.run do
   let mut defs := []
   let mut previous := ""
   for (edge, i) in edges.zipIdx do
     let name := "through" ++ toString (i + 1)
-    let expr := if i == 0 then edge.migrate.getD "" else
-      s!"fun old new => ∃ mid, {previous} old mid ∧ {edge.migrate.getD ""} mid new"
-    defs := defs ++ [s!"private def {name} : {source.surface} → {edge.surface} → Prop :=\n  {expr}"]
+    let next := qualifier ++ edge.migrate.getD ""
+    let expr := if i == 0 then next else
+      s!"fun old new => ∃ mid, {previous} old mid ∧ {next} mid new"
+    defs := defs ++ [s!"private def {name} : {qualifier}{source.surface} → {qualifier}{edge.surface} → Prop :=\n  {expr}"]
     previous := name
   let target := edges.getLast?.getD source
   let final := if edges.isEmpty then "Eq" else previous
-  return String.intercalate "\n" (imports.map ("import " ++ ·)) ++ s!"\n\nnamespace {mod}\n\n" ++
-    String.intercalate "\n\n" (defs ++ [s!"def migrate : {source.surface} → {target.surface} → Prop :=\n  {final}"]) ++
-    s!"\n\nend {mod}\n"
+  return String.intercalate "\n\n" (defs ++ [s!"def migrate : {qualifier}{source.surface} → {qualifier}{target.surface} → Prop :=\n  {final}"])
+
+def relationText (mod : String) (source : Node) (edges : List Node) : String :=
+  String.intercalate "\n" ((relationImports source edges).map ("import " ++ ·)) ++
+    s!"\n\nnamespace {mod}\n\n" ++ relationDefinition source edges ++ s!"\n\nend {mod}\n"
 
 def continuityRoots (cfg : Config) : List Entry :=
   cfg.rollover.toList.flatMap fun r =>
-    r.storage.toList ++ r.continuity.toList.flatMap fun c => [c.epoch, c.handoff, c.admission, c.coverage]
+    r.storage.toList ++ r.service.toList ++
+      r.continuity.toList.flatMap fun c => [c.epoch, c.handoff, c.admission, c.coverage]
 
 private def continuityChecks (c : Continuity) (previous : Entry) : String := Id.run do
   let args := (List.range c.parameters).map (fun i => "x" ++ toString i)

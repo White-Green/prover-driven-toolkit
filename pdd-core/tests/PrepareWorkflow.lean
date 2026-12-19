@@ -153,6 +153,10 @@ private def suite (root core : FilePath) : IO Unit := do
     let lock ← loadJson "release.lock"
     let saved ← asString (← field (← field lock "archive") "release")
     let archived ← loadJson (FilePath.mk "releases" / saved / "release.json")
+    let stamp ← field archived "archivedAt"
+    let pin := (← field lock "archive").setObjVal! "archivedAt" stamp
+    ensure ((← verifiedHistory repo) == Json.mkObj [("asOf", stamp), ("history", toJson [pin])])
+      "the freshly archived predecessor was not pinned in release.lock"
     let oldDeps ← field (← field archived "provenance") "dependencies"
     let pinned := fun pin => toJson [({path := "../shared", commit := some pin} : Dependency)]
     ensure (oldDeps == pinned depA && (← field lock "dependencies") == pinned depB &&

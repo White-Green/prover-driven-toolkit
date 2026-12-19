@@ -27,8 +27,9 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          repository: White-Green/prover-driven-toolkit
           path: pdd
-          ref: PDD_TOOLKIT_COMMIT # Pin a toolkit snapshot available in this repository.
+          ref: PDD_TOOLKIT_COMMIT # Replace with a reviewed 40-character toolkit commit ID.
           persist-credentials: false
       - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends elan zstd
       - working-directory: pdd/pdd-core

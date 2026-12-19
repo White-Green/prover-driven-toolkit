@@ -50,11 +50,13 @@ private def ancestor (root : FilePath) (older newer : String) : IO Unit := do
   try discard <| Commit.git root #["merge-base", "--is-ancestor", older, newer]
   catch e => throw <| IO.userError s!"Expected {older} in the history of {newer}.\n{e}"
 
+private def fullCommit (root : FilePath) (id : String) : IO Unit := do
+  ensure ([40, 64].contains id.length && id.toList.all Char.isHexDigit &&
+    (← Commit.resolve root id) == id) "Expected a full commit ID"
+
 private def checkCheckout (root : FilePath) (target : Target) : IO Unit := do
   Commit.requireCompleteHistory root
-  for id in [target.base, target.candidate] do
-    ensure ([40, 64].contains id.length && id.toList.all Char.isHexDigit &&
-      (← Commit.resolve root id) == id) "Expected a full commit ID"
+  for id in [target.base, target.candidate] do fullCommit root id
   clean root target.candidate
   ancestor root target.base target.candidate
 
@@ -89,6 +91,64 @@ def checkTree (root : FilePath) (target : Target) (editable : List String) : IO 
     ensure (editable.contains path == (target.scope == .release))
       s!"Unexpected {target.scope} change: {path.quote}"
 
+/-- In explicit Git mode the trusted caller supplies the approved specification.
+    Do not read a branch, tag or policy from the implementation PR. -/
+structure GitRequest where
+  app : String
+  target : Target
+  spec : Option String
+  editableDirectory : Option String
+
+def gitRequest (scope : Scope) (args : List String) : IO GitRequest := do
+  let opts ← Args.parse [("--app", 1), ("--base", 1), ("--spec", 1),
+    ("--candidate", 1), ("--editable-dir", 1), ("--history", 0)] args
+  ensure opts.positional.isEmpty "Unexpected positional arguments"
+  let spec ← opts.optional "--spec"
+  ensure (spec.isSome == (scope == .release)) "Supply --spec only for a release"
+  let dir ← opts.optional "--editable-dir"
+  let history := opts.options.filter (·.1 == "--history")
+  ensure (history.length ≤ 1 && (history.isEmpty || dir.isNone)) "Conflicting or repeated policies"
+  let editableDirectory := if history.isEmpty then some (dir.getD "LLMGenerated") else none
+  return { app := (← opts.optional "--app").getD "."
+           target := ⟨scope, ← opts.required "--base", ← opts.required "--candidate"⟩
+           spec, editableDirectory }
+
+def checkDirectory (root : FilePath) (target : Target) (spec : Option String)
+    (dir : String) : IO Unit := do
+  checkCheckout root target
+  discard <| Update.checkedPath dir
+  ensure (!dir.startsWith "." && !dir.contains "/" && !dir.contains "\\")
+    "Expected a top-level implementation directory"
+  let reference ← match target.scope, spec with
+    | .spec, none => pure target.base
+    | .release, some id => fullCommit root id; pure id
+    | _, _ => throw <| IO.userError "Unexpected specification argument"
+  for id in [target.base, target.candidate, reference].eraseDups do
+    let registered ← Commit.git root #["ls-tree", "--name-only", id, "--", "release.config.json"]
+    ensure registered.isEmpty "Registered releases require --history"
+  let prefixDir := dir ++ "/"
+  for file in ["lakefile.lean", "lean-toolchain", "lake-manifest.json"] do
+    let entry ← Commit.git root #["--literal-pathspecs", "ls-tree", target.candidate, "--", file]
+    ensure (entry.startsWith "100644 blob ") s!"Missing or non-regular file: {file}"
+  let entries ← Commit.git root #["--literal-pathspecs", "ls-tree", "-rz", target.candidate, "--", dir]
+  for line in entries.splitOn "\x00" do
+    if line.isEmpty then continue
+    ensure (line.startsWith "100644 blob ") "Only regular implementation files are allowed"
+  let diff ← Commit.git root #["diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv",
+    "--no-renames", "--ignore-submodules=none", reference, target.candidate, "--"]
+  for path in diff.splitOn "\x00" do
+    if path.isEmpty then continue
+    if target.scope == .spec then
+      ensure (!(path == dir || path.startsWith prefixDir)) s!"Implementation changed in spec PR: {path}"
+    else
+      discard <| Update.checkedPath path
+      ensure (path.startsWith prefixDir && path.endsWith ".lean") s!"Unapproved change: {path}"
+  let hasState ← [target.base, target.candidate].anyM fun id => do
+    let files ← Commit.git root #["ls-tree", "--name-only", "-r", id, "--", "State", "state"]
+    return !files.isEmpty
+  if hasState then
+    ensure ((← StateHistory.run ["check", "--base", target.base]) == 0) "Invalid state history"
+
 private def env (key : String) : IO String := do
   let some value ← IO.getEnv key | throw <| IO.userError s!"Missing {key}"
   return value
@@ -101,34 +161,29 @@ private def lake (args : Array String) : IO Unit := do
   let code ← child.wait
   ensure (code == 0) s!"{command} failed ({code})"
 
-def usage := "lake exe PddCi <app> (github|spec <base> <candidate>|release <base> <candidate>) " ++
+def usage := "lake exe pdd.ci (spec|release) --git --base SHA --candidate SHA [--spec SHA] " ++
+  "[--app DIR] [--editable-dir LLMGenerated | --history]\n" ++
+  "lake exe PddCi <app> (github|spec <base> <candidate>|release <base> <candidate>) " ++
   "(--editable <file.lean> ...|--history)"
 
-def run (args : List String) : IO Unit := do
-  if args == ["--help"] || args == ["-h"] then IO.println usage; return
-  let dir :: args := args | throw <| IO.userError usage
-  let root ← IO.FS.realPath dir
-  let (target, policy) ← match args with
-    | "github" :: tail => do
-      let t ← githubTarget (← env "GITHUB_EVENT_NAME") (← env "GITHUB_REPOSITORY") (← env "GITHUB_SHA")
-        (← loadJson (← env "GITHUB_EVENT_PATH"))
-      pure (t, tail)
-    | "spec" :: base :: head :: tail => pure (⟨.spec, base, head⟩, tail)
-    | "release" :: base :: head :: tail => pure (⟨.release, base, head⟩, tail)
-    | _ => throw <| IO.userError usage
+private def verify (root : FilePath) (target : Target) (policy : List String)
+    (request : Option GitRequest) : IO Unit := do
   IO.eprintln s!"PDD {target.scope}: {target.base} → {target.candidate}"
   ReleasePreparation.inDirectory root do
-    match policy with
-    | "--editable" :: files => checkTree root target files
-    | ["--history"] =>
+    match request.bind (·.editableDirectory), policy with
+    | some dir, _ => checkDirectory root target (request.bind (·.spec)) dir
+    | none, "--editable" :: files => checkTree root target files
+    | none, ["--history"] =>
       checkCheckout root target
       let code ← match target.scope with
         | .spec => StateHistory.run ["check", "--base", target.base]
         | .release => do
-          let spec ← approved root target.base
+          let spec ← match request.bind (·.spec) with
+            | some id => fullCommit root id; pure id
+            | none => approved root target.base
           ReleasePreparation.run ["check", "--base", target.base, "--spec", spec]
       ensure (code == 0) "History verification failed"
-    | _ => throw <| IO.userError usage
+    | _, _ => throw <| IO.userError usage
     match target.scope with
     | .spec => lake #["run", "pdd.check", "--no-llm"]
     | .release =>
@@ -136,5 +191,25 @@ def run (args : List String) : IO Unit := do
       lake #["build"]
       lake #["test"]
     clean root target.candidate
+
+def run (args : List String) : IO Unit := do
+  if args == ["--help"] || args == ["-h"] then IO.println usage; return
+  if let kind :: "--git" :: tail := args then
+    let scope ← match kind with
+      | "spec" => pure Scope.spec
+      | "release" => pure Scope.release
+      | _ => throw <| IO.userError usage
+    let req ← gitRequest scope tail
+    return ← verify (← IO.FS.realPath req.app) req.target ["--history"] (some req)
+  let dir :: rest := args | throw <| IO.userError usage
+  let root ← IO.FS.realPath dir
+  match rest with
+  | "github" :: tail =>
+    let t ← githubTarget (← env "GITHUB_EVENT_NAME") (← env "GITHUB_REPOSITORY") (← env "GITHUB_SHA")
+      (← loadJson (← env "GITHUB_EVENT_PATH"))
+    verify root t tail none
+  | "spec" :: base :: head :: tail => verify root ⟨.spec, base, head⟩ tail none
+  | "release" :: base :: head :: tail => verify root ⟨.release, base, head⟩ tail none
+  | _ => throw <| IO.userError usage
 
 end PddCore.Ci

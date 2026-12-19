@@ -1,5 +1,6 @@
 import PddCore.ReleasePreparation.Edition
 import PddCore.ReleasePreparation.DeploymentRecord
+import PddCore.ReleasePreparation.References
 import PddCore.Archive.History
 import PddCore.Archive.UpdateBuild
 import PddCore.StateHistory
@@ -144,6 +145,13 @@ private def collectChanges (app : FilePath) (archive : Revision) (cfg : Config) 
   let generated := [lockPath, leanPath cfg.relationModule, aliasPath]
   return (archiveFiles ++ generated).map (fun p => (p, app / p))
 
+private def facadeSource (root : FilePath) (mod : String) (nodes : List Node) (archive : Revision) :
+    IO String := do
+  let (refs, source) ← archiveReferences root mod nodes archive
+  ensure (refs.any (·.sha256 == archive.sha256))
+    "The previous release does not provide an archived execution model and storage contract"
+  return source
+
 private def checkLocal (repo tmp : FilePath) (restored : Option (FilePath × String) := none) : IO Unit := do
   if let some (manifest, pin) := restored then
     Update.verifyRestored repo manifest pin
@@ -155,12 +163,22 @@ private def checkLocal (repo tmp : FilePath) (restored : Option (FilePath × Str
     let cfg ← Edition.resolve raw edition
     let archive : Revision ← IO.ofExcept <| lock.getObjValAs? Revision "archive"
     let archiveManifest ← verified repo archive
+    ensure ((lock.getObjVal? "archiveRefs").toOption == cfg.archiveRefs?.map toJson &&
+        (lock.getObjVal? "currentRefs").toOption == cfg.currentRefs?.map toJson)
+      "release.lock references do not match the protected release configuration"
+    discard <| verifiedHistory repo
     let provenance ← field archiveManifest "provenance"
     ensure ((← field provenance "commit") == (← field lock "base"))
       "release.lock base does not match the archived release commit"
     let source : Entry ← IO.ofExcept <| (← field provenance "binding").getObjValAs? Entry "target"
     let fromHead : Head ← IO.ofExcept <| provenance.getObjValAs? Head "state"
     let nodes ← readChain repo
+    if let some mod := cfg.archiveRefs? then
+      discard <| verifiedCurrentRefs repo
+      let generated ← facadeSource repo mod nodes archive
+      let file ← checkedPath repo (leanPath mod)
+      ensure ((← IO.FS.readBinFile (← ioPath file)) == generated.toUTF8)
+        "Generated archive facade does not match pinned releases and approved states"
     let path ← migrationPath nodes fromHead
     ensure ((← field lock "source") == toJson source && (← field lock "sourceState") == toJson fromHead &&
       (← field lock "path") == toJson (path.map Node.head) && (← field lock "state") == toJson nodes.getLast!.head)
@@ -215,6 +233,10 @@ private def execute (repo stage : FilePath) (base approved : String) (existing c
     ("configuration", toJson (← fileDigest (app / configPath))), ("parents", toJson parents)]
   let info := (cfg.rollover.bind (·.storage)).elim info fun storage =>
     info.setObjVal! "shippedStorage" (toJson storage)
+  let info := (cfg.rollover.bind (·.service)).elim info fun service =>
+    info.setObjVal! "shippedService" (toJson service)
+  let info := (cfg.rollover.bind fun r => r.storage.bind fun _ => r.continuity).elim info fun c =>
+    info.setObjVal! "shippedEpochParameters" (toJson c.parameters)
   let known ← findArchive repo (← Commit.resolve repo (reuse.getD "HEAD")) info
   let stamp ← match known with
     | some (stamp, _) => pure stamp
@@ -238,6 +260,7 @@ private def execute (repo stage : FilePath) (base approved : String) (existing c
     History.capturePrepared "releases" policy (parents.map archivePath).toArray info stamp
   ensure (known.all (·.2 == pin)) "Reconstructed archive differs from the previously prepared release"
   let archive : Revision := ⟨name, pin⟩
+  let pins ← historyPins app archive
   -- A new dependency tree must not reuse the old checkout's Lake cache,
   -- path dependencies or native packages. Only frozen inputs cross over.
   let app ← if buildInputs.isEmpty then pure app else do
@@ -265,20 +288,25 @@ private def execute (repo stage : FilePath) (base approved : String) (existing c
     if ← file.pathExists then IO.FS.removeFile file
   let next := raw.edition.map fun _ => Edition.id base approved
   let candidate ← Edition.resolve raw next
+  let archiveSource ← candidate.archiveRefs?.mapM fun mod => facadeSource app mod nodes archive
   let editionFiles ← match next with
     | none => pure []
     | some id =>
       Edition.materialize app raw id current previousEdition (some archive)
         (cfg.rollover.map (·.outgoing)) (shippedEpoch := (cfg.rollover.bind (·.continuity)).map (·.epoch))
-        (shippedStorage := cfg.rollover.bind (·.storage))
+        (shippedStorage := cfg.rollover.bind (·.storage)) (archiveSource := archiveSource)
   Commit.put app (leanPath candidate.relationModule) (← readRoute path candidate).toUTF8
   let lock := Json.mkObj [("version", toJson 1), ("kind", "prepared"), ("base", toJson base),
     ("repositoryRoots", toJson repository),
     ("dependencies", toJson raw.dependencies), ("buildInputs", approvedId buildInputs),
     ("specCommit", toJson approved), ("oldSpec", toJson oldSpec), ("spec", toJson newSpec),
-    ("archive", toJson archive), ("sourceState", toJson oldHead), ("state", toJson current.head),
+    ("archive", toJson archive), ("historyPins", pins),
+    ("sourceState", toJson oldHead), ("state", toJson current.head),
     ("path", toJson (path.map Node.head)), ("source", toJson cfg.binding.target), ("edition", toJson next)]
+  let lock := candidate.archiveRefs?.elim lock fun mod => lock.setObjVal! "archiveRefs" (toJson mod)
+  let lock := candidate.currentRefs?.elim lock fun refs => lock.setObjVal! "currentRefs" (toJson refs)
   Commit.put app lockPath (jsonBytes lock)
+  if candidate.currentRefs?.isSome then discard <| verifiedCurrentRefs app
   let additions ← collectChanges app archive candidate aliasPath
   let regenerated := (newGenerated.filter (fun p => p != aliasPath && !selected raw p)).map
     (fun (p : String) => (p, app / p))

@@ -7,6 +7,7 @@ import PddCore.Protocol
 import PddCore.ProgramProtocol
 import PddCore.Transition
 import PddCore.Project
+import PddCore.Config
 import PddCore.ApplicationGeneration
 import PddCore.SourcePolicy
 import PddCore.ProjectSourcePolicy

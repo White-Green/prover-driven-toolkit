@@ -11,6 +11,26 @@
 LLM の起動、自動マージ、本番配布は接続先と権限設定が必要なため、ここでは接続方法を示します。
 [履歴を使うアプリ](#履歴を使うアプリ) では差分の判定と依存の取得方法も変わります。
 
+## コミットを直接指定する
+
+[ディレクトリ別の HTTP プロジェクト](http-spec.md) は GitHub のイベント形式に依存しません。
+信頼するジョブで比較元、承認済み仕様、検査対象の完全なコミット ID を決めます。
+履歴を省略せずに取得し、検査対象を `app/` に checkout して、固定した toolkit の `pdd/pdd-core/` から該当する方を実行します。
+
+```sh
+lake exe pdd.ci spec --git --app ../../app --base "$BASE" --candidate "$CANDIDATE"
+lake exe pdd.ci release --git --app ../../app --base "$BASE" --spec "$APPROVED" --candidate "$CANDIDATE"
+```
+
+仕様 PR では比較元から `LLMGenerated/` を変更できません。リリース PR では承認済み仕様との相違をこのディレクトリの通常の Lean ファイルに限定します。
+名前を変えた場合は両方に `--editable-dir` を指定します。状態のあるプロジェクトでは `State/` の履歴も比較元と照合します。
+リリースの準備を登録したプロジェクトでは、両方に `--history` を付けます。リリース PR で新しいアーカイブや移行関係の再構築を検査するためです。
+この場合、実装の変更範囲は登録済みのリリース設定で決めます。
+
+`--spec` は検査する実装の作者が自由に指定できないようにします。承認元の判定は呼び出し側の責任です。
+候補側の Lake を起動する前に差分を検査するため、検査コマンド自体は候補から独立した checkout で実行してください。
+仕様検査では `pdd.check --no-llm`、リリース検査では `pdd.check`、ビルド、`lake test` まで実行します。
+
 ## 利用側の workflow に書く処理
 
 `app/` にアプリ、`pdd/` にレビュー済みの toolkit を配置し、Lean が使える状態で次の1ステップを実行します。
@@ -56,8 +76,7 @@ lake exe PddCi ../../app release "$B" "$H" --editable App/Impl.lean App/Proof.le
 
 ### toolkit の取得方法
 
-- 例では、アプリと同じ非公開リポジトリから toolkit のコミットを取得します。あらかじめ管理者がアプリのブランチと独立した保護タグ等で、ルート直下に `pdd-core/` と `pdd-http/` がある版を参照できるようにします。アプリを読む人に公開できるソースだけを含めます。アプリ本体のコミット ID は指定しません。
-- 公開リポジトリから直接取得できる場合は、2回目の `with` に `repository: owner/repository` を追加し、そのリポジトリのコミットを固定します。
+- 例の2回目の checkout では公開リポジトリ [White-Green/prover-driven-toolkit](https://github.com/White-Green/prover-driven-toolkit) を `pdd/` に取得します。`PDD_TOOLKIT_COMMIT` にはこのリポジトリのレビュー済みコミットを指定します。
 - [別の非公開リポジトリの checkout](https://github.com/actions/checkout#checkout-multiple-repos-private) には専用の認証が必要です。PR にその秘密を渡せない環境では、保護された準備処理で依存を供給します。検査用 CLI はその固定した版から起動し、アプリの Lake 設定を読む前に Git の検査を行います。
 
 ### 権限とマージ条件

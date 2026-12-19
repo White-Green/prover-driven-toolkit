@@ -102,6 +102,8 @@ structure OpenApiPropertyObligationsRenderConfig where
   imports : List String
   namespaceName : String
   openNamespaces : List String := []
+  /-- Optional generated response domain referring to the wire schema types. -/
+  replyDeclarations : String := ""
   bodyRenderConfig : OperationBodyRenderConfig
   operationBindingConfig : OperationBindingConfig
   /-- Optional `RequestSource -> EndpointId` projection for operation-tagged requests. -/
@@ -750,6 +752,7 @@ structure OpenApiRequestBodyDerivedAssignment where
   targetFieldName : String
   valueExpr : String
   fromCredential : Bool := false
+  fromRequestHead : Bool := false
 
 structure OpenApiSecurityRenderConfig where
   /--

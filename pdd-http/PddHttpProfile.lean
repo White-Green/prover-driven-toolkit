@@ -2,6 +2,7 @@ import PddHttpProfile.Authorization
 import PddHttpProfile.Cookie
 import PddHttpProfile.Credential
 import PddHttpProfile.Form
+import PddHttpProfile.Include
 import PddHttpProfile.JsonServer
 import PddHttpProfile.OpenApi
 import PddHttpProfile.OpenApiModel

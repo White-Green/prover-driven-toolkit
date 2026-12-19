@@ -22,6 +22,32 @@ def expectNotContains (source unexpected label : String) : IO Unit :=
   else
     pure ()
 
+def testStatusOnly : IO Unit := IO.FS.withTempFile fun handle path => do
+  handle.putStr "
+openapi: 3.1.0
+paths:
+  /ready:
+    get:
+      operationId: ready
+      x-pdd:
+        leanStatement:
+          name: Demo.Ready
+          statement: 'out = Std.Http.Status.noContent'
+      responses:
+        '204': {description: ready}
+        '400': {description: invalid}
+"
+  handle.flush
+  let config := OpenApiApplicationConfig.statusOnly "Demo.Web" "Spec.Types" path
+  let files ← config.adapterConfig.generatedFiles
+  for (leaf, fragment) in [("Input", "import Spec.Types"),
+      ("Contracts", "out = Std.Http.Status.noContent"),
+      ("EndpointSpec", "Demo.Ready before out"),
+      ("HttpServer", "Demo.Web.encode"), ("HttpServer", "Demo.Web.Op")] do
+    let some (_, source) := files.find? (·.1 == config.layout.filePath leaf)
+      | fail s!"missing status-only module {leaf}"
+    expectContains source fragment leaf
+
 def testApplicationConfig : IO Unit := do
   let layout := PddCore.ApplicationModuleLayout.forRoot "Example"
   let properties : OpenApiPropertyObligationsRenderConfig :=
@@ -2068,6 +2094,7 @@ def main : IO Unit := do
 "
 
 def run : IO Unit := do
+  testStatusOnly
   testApplicationConfig
   testCredentialSourceParsing
   testFormAndRedirectBoundaries

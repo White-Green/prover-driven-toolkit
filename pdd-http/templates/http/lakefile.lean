@@ -15,17 +15,6 @@ lean_exe PddProjectTool where
 lean_exe AppHttp where
   root := `App.Generated.HttpMain
 
-def invokeTool (args : List String) : ScriptM UInt32 := do
-  let process ← IO.Process.spawn { cmd := "lake", args := #["exe", "PddProjectTool"] ++ args.toArray }
-  process.wait
-
-script pdd.generate args do invokeTool ("generate" :: args)
-
-script pdd.check args do
-  let fresh ← invokeTool ["generate", "--check"]
-  if fresh != 0 then return fresh
-  invokeTool ("check" :: args)
-
 @[test_driver]
 script tests do
   let build ← IO.Process.spawn { cmd := "lake", args := #["build", "AppHttp"] }
