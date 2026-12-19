@@ -5,7 +5,7 @@ package pdd_http where
 
 require pdd_core from "../pdd-core"
 require L4YAML from git "https://github.com/nasa-jpl/L4YAML.git"
-  @ "1f1718c1cf62f5c0c126ff7c860b02d5f3b49852"
+  @ "e294c713bb52e203c2661f38fd01e3211ab8f245"
 require «lean4-base64» from git
   "https://github.com/predictable-machines/lean4-base64" @
     "15d78695c5c1e2d6d2d911f5115321648edd3153"
