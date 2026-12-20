@@ -23,6 +23,9 @@ structure Node where
   durable : String
   projection : String
   migrate : Option String
+  /-- Lean omits optional JSON fields ending in ? when absent. Pre-invariant
+      nodes therefore retain their exact canonical bytes and parent pins. -/
+  invariant? : Option String := none
 deriving ToJson, FromJson, BEq, Inhabited
 
 structure Origin where
@@ -34,6 +37,7 @@ deriving ToJson, FromJson
 inductive BindingSite where
   | argument (index : Nat) (parameters : List Nat) (target : String)
   | projection (field : String)
+  | invariant (field : String)
 deriving BEq
 
 structure Binding where
@@ -48,6 +52,7 @@ instance : ToJson Binding where
     | .argument index parameters target =>
       [("argument", toJson index), ("parameters", toJson parameters), ("target", toJson target)]
     | .projection field => [("projection", toJson field)]
+    | .invariant field => [("invariant", toJson field)]
 
 private def defaultField [FromJson α] (j : Json) (key : String) (value : α) : Except String α := do
   match (← j.getObj?).get? key with
@@ -57,10 +62,15 @@ private def defaultField [FromJson α] (j : Json) (key : String) (value : α) : 
 instance : FromJson Binding where
   fromJson? j := do
     let obj ← j.getObj?
-    let site ← if obj.contains "projection" then do
+    let site ← if obj.contains "projection" || obj.contains "invariant" then do
+        if obj.contains "projection" && obj.contains "invariant" then
+          throw "A binding cannot specify both projection and invariant"
         if ["argument", "parameters", "target"].any obj.contains then
           throw "A state projection cannot specify argument, parameters or target"
-        pure (BindingSite.projection (← j.getObjValAs? String "projection"))
+        if obj.contains "invariant" then
+          pure (BindingSite.invariant (← j.getObjValAs? String "invariant"))
+        else
+          pure (BindingSite.projection (← j.getObjValAs? String "projection"))
       else do
         pure (BindingSite.argument (← j.getObjValAs? Nat "argument")
           (← defaultField j "parameters" []) (← defaultField j "target" "surface"))
@@ -72,6 +82,9 @@ structure Config where
   bindings : List Binding
   aliases : List String := []
 deriving ToJson
+
+def Config.bindsInvariant (cfg : Config) : Bool :=
+  cfg.bindings.any (fun b => b.site matches .invariant _)
 
 def Config.extendsBindings (current previous : Config) : Bool :=
   previous.bindings.all current.bindings.contains && current.currentModule == previous.currentModule &&
@@ -139,12 +152,14 @@ def readConfig (root : FilePath) : IO Config := do
   let all := ["SurfaceState", "DurableSurfaceState", "durableSurfaceState"] ++ cfg.aliases
   for n in all do discard <| leanName n
   ensure (all.eraseDups == all) "duplicate current state alias"
+  if cfg.bindsInvariant then
+    ensure (cfg.aliases.contains "invariant") "include invariant in the current state aliases"
   for b in cfg.bindings do
     for n in [b.module, b.name] do discard <| leanName n
     match b.site with
     | .argument _ _ target =>
       ensure (["surface", "durable"].contains target) s!"unknown binding target {target}"
-    | .projection field => discard <| leanName field
+    | .projection field | .invariant field => discard <| leanName field
   return cfg
 
 private partial def inputs (root : FilePath) (rel : String) (top : Bool) : IO (List Input) := do
@@ -165,7 +180,8 @@ private partial def inputs (root : FilePath) (rel : String) (top : Bool) : IO (L
     | _ => throw <| IO.userError s!"unsupported node input {path}"
   return files.mergeSort (fun a b => a.path <= b.path)
 
-def capture (root : FilePath) (id : String) (parent : Option Head) : IO Node := do
+def capture (root : FilePath) (id : String) (parent : Option Head)
+    (bindInvariant := false) : IO Node := do
   checkId (← stateRoot root) id
   let files ← inputs root (nodeDir id) true
   let has := fun (s : String) => files.any (fun f => f.path == nodeDir id ++ "/" ++ s)
@@ -179,7 +195,8 @@ def capture (root : FilePath) (id : String) (parent : Option Head) : IO Node := 
     surface := ns ++ ".SurfaceState"
     durable := ns ++ ".DurableSurfaceState"
     projection := ns ++ ".durableSurfaceState"
-    migrate := parent.map fun _ => ns ++ ".migrate" }
+    migrate := parent.map fun _ => ns ++ ".migrate"
+    invariant? := if bindInvariant then some (ns ++ ".invariant") else none }
 
 /-- Seal the same UTF-8 text bytes that Git stores under state/** eol=lf,
     including drafts edited with a Windows editor. Never rewrite a sealed node. -/
@@ -217,7 +234,7 @@ def readChain (root : FilePath) : IO (List Node) := do
     ensure (node.head == head && data == jsonBytes (toJson node)) s!"invalid node manifest or pin for {head.node}"
     -- The historical compiler is provenance, covered by the immutable head.
     -- The audit compiles the very same source again with the selected compiler.
-    let observed ← capture root head.node node.parent
+    let observed ← capture root head.node node.parent node.invariant?.isSome
     ensure ({ observed with toolchain := node.toolchain } == node)
       s!"state inputs differ from sealed node {head.node}"
     chain := node :: chain

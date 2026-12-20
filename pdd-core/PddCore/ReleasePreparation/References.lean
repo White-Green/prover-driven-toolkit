@@ -134,7 +134,8 @@ private def pinnedChain (root : FilePath) (head : Head) : IO (List Node) := do
     let node : Node ← IO.ofExcept <| fromJson? (← readJson bytes)
     let ns := declPrefix pin.node
     ensure (node.head == pin && bytes == jsonBytes (toJson node) &&
-        node.surface == ns ++ ".SurfaceState" && node.migrate == node.parent.map (fun _ => ns ++ ".migrate"))
+        node.surface == ns ++ ".SurfaceState" && node.migrate == node.parent.map (fun _ => ns ++ ".migrate") &&
+        node.invariant?.all (· == ns ++ ".invariant"))
       s!"Invalid sealed state node {pin.node}"
     for file in node.files do
       ensure (file.path.startsWith (nodeDir pin.node ++ "/") && digest (← read file.path) == file.sha256)

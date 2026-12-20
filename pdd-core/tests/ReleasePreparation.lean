@@ -195,6 +195,15 @@ private def relations : IO Unit := do
     "intermediate state relationship was dropped"
   ensure ((relationText "Fixture.Migration" c []).contains "C.State → C.State → Prop :=\n  Eq")
     "unchanged surface state must be related by equality"
+  ensure ((toJson a).getObjVal? "invariant" |>.isOk |>.not)
+    "an unbound node changed its canonical JSON"
+  let middle := { b with invariant? := some "B.invariant" }
+  let last := { c with parent := some middle.head, invariant? := some "C.invariant" }
+  let composed := relationDefinition a [middle, last] "_root_."
+  ensure (composed.contains "_root_.B.migrate old new ∧ _root_.B.invariant new" &&
+      composed.contains "∃ mid, through1 old mid ∧ _root_.C.migrate mid new ∧ _root_.C.invariant new" &&
+      !composed.contains "A.invariant")
+    "composition must check each migrated witness without assuming an invariant on its input"
   let result ← (migrationPath [a,b,c] {a.head with sha256 := b.head.sha256}).toBaseIO
   ensure (!result.isOk) "state name without its exact pin was accepted"
 

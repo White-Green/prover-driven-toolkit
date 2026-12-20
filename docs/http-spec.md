@@ -177,15 +177,38 @@ lake exe HttpApp 8080
 
 ### 永続化設定の状態型を直接検査する
 
-`State/config.json` の `bindings` に次の項目を登録すると、設定の `state` フィールドと今の `State.SurfaceState` が Lean の定義上等しいかを検査します。検査のためだけの変換関数は不要です。状態を引数に取る仕様が別にある場合は、[引数の登録](history.md) も併用します。
+状態型と不変条件を `State/State.lean` にまとめます。次の例では本の ID が正で重複せず、次に割り当てる番号より小さいことを要求します。
+
+```lean
+def invariant (s : SurfaceState) : Prop :=
+  0 < s.nextId ∧ (s.books.map (·.id)).Nodup ∧
+  ∀ b ∈ s.books, 0 < b.id ∧ b.id < s.nextId
+```
+
+`State/config.json` の `aliases` に `"invariant"` を加え、`bindings` に次の 3 件を登録します。状態型と、永続化・HTTP が使う述語を [確定した状態版](history.md) に結び付けます。
 
 ```json
-{
-  "module": "Config.PddConfig",
-  "name": "Bookshelf.Config.pdd_persist_config",
-  "projection": "PddPersist.Config.state"
-}
+[
+  {"module":"Config.PddConfig","name":"Bookshelf.Config.pdd_persist_config","projection":"PddPersist.Config.state"},
+  {"module":"Config.PddConfig","name":"Bookshelf.Config.pdd_persist_config","invariant":"PddPersist.Config.invariant"},
+  {"module":"Config.PddConfig","name":"Bookshelf.Config.http_config","invariant":"PddHttp.Config.invariant"}
+]
 ```
+
+```lean
+def pdd_persist_config : PddPersist.Config where
+  state := State.SurfaceState
+  invariant := State.invariant
+  drivers := [PddPersistSqlite.driver]
+
+def http_config : PddHttp.Config where
+  state := some pdd_persist_config.state
+  invariant := pdd_persist_config.invariant
+```
+
+状態付きの `include_openapi_spec` では、選択した定理の一覧が空でも不変条件を検査します。`OperationSpec` は YAML から生成した操作の仕様で、`EndpointSpec` は前後状態の不変条件と操作の仕様を合わせた命題です。YAML には応答と個々の状態遷移だけを書きます。たとえば ID の再利用を防ぐには、削除しても `nextId` を戻さないという遷移が必要です。
+
+`SharedContract.reviewedInvariant` でモデルの述語と `surfaceInvariant` の一致を証明します。`SharedApplication.valid` は初期状態からの任意の有限実行について、表層状態が存在し、すべての表層表現が不変条件を満たすことを保証します。長さ 0 の実行、並行実行、失敗や再起動を含みます。ローリング更新では稼働中の各版にその版の述語を適用し、新版には移行が確定した時点から適用します。
 
 ### 操作ごとの状態と観測値
 

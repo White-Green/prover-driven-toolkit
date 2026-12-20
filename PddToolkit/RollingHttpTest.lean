@@ -6,6 +6,7 @@ namespace RolloutExample
 def config : PddHttp.Config where
   openapi_spec := "pdd-http/tests/credentials-typed.yaml"
   state := some String
+  invariant := fun (s : String) => s ≠ ""
 
 PddHttp.include_openapi_spec config PddHttp.spec_recommended where
   theorem extra : ∀ req, program req = program req
@@ -23,6 +24,9 @@ example (h : PddCore.FallibleEffectHandler Effect String) :
 
 example : HEq (deployment.scenario.plan.service .current) (serviceOf app.handle) :=
   app.correct.endpoints.endpoint
+
+example : deployment.Preserves (serviceOf app.handle) :=
+  app.correct.preserves
 
 example : ∀ req, app.handle req = app.handle req := app.correct.extra
 

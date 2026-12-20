@@ -32,9 +32,10 @@ structure Covered : Prop where
   existsImage : ∃ store, s.Image store
   represents : ∀ store, s.Image store → ∃ old, s.archived old store
 
-def Readable (migrate : s.Old → Surface → Prop) : Prop :=
+def Readable (invariant : Surface → Prop) (migrate : s.Old → Surface → Prop) : Prop :=
   ∀ store, s.Image store → ∀ old, s.archived old store →
-    (∃ value, s.current value store) ∧ ∀ value, s.current value store → migrate old value
+    (∃ value, s.current value store) ∧
+      ∀ value, s.current value store → migrate old value ∧ invariant value
 
 /-- The reviewed plan selects the actual write program and the logical
     transitions it should implement. The request type ranges over supported
@@ -68,32 +69,33 @@ def domain (w : s.Writer) : Option (s.Old → Surface → Prop) → StatePred s.
 
 /-- New fields may be projected away. The approved legacy view of a written
     value need not be the inverse of the initial surface migration. -/
-def committed (w : s.Writer) (legacy : Option (s.Old → Surface → Prop))
+def committed (invariant : Surface → Prop) (w : s.Writer) (legacy : Option (s.Old → Surface → Prop))
     (old : s.Old) (req : w.program.Request) (reply : w.program.Response req)
     (after : s.epoch.Storage) : Prop :=
   (∃ value, s.current value after) ∧
-  (∀ value, s.current value after → w.post old req reply value) ∧
+  (∀ value, s.current value after → w.post old req reply value ∧ invariant value) ∧
   ∀ compatible ∈ legacy, (∃ prior, s.archived prior after) ∧
     ∀ prior, s.archived prior after → ∀ value, s.current value after → compatible prior value
 
 /-- A failed write on a legacy image need not make it readable by the new
     program. Every uncertain outcome must be either unchanged or a valid
     commit. No retry rule is assumed for application commands. -/
-def result (w : s.Writer) (legacy : Option (s.Old → Surface → Prop))
+def result (invariant : Surface → Prop) (w : s.Writer) (legacy : Option (s.Old → Surface → Prop))
     (before : s.epoch.Storage) (old : s.Old) (req : w.program.Request)
     (reply : w.program.Response req) (after : s.epoch.Storage) : Prop :=
   match w.outcome req reply with
-  | .success => s.committed w legacy old req reply after
+  | .success => s.committed invariant w legacy old req reply after
   | .notApplied => after = before
-  | .unknown => after = before ∨ s.committed w legacy old req reply after
+  | .unknown => after = before ∨ s.committed invariant w legacy old req reply after
 
-structure Writable (w : s.Writer) (legacy : Option (s.Old → Surface → Prop)) : Prop where
+structure Writable (invariant : Surface → Prop) (w : s.Writer)
+    (legacy : Option (s.Old → Surface → Prop)) : Prop where
   commands : ∀ before, s.domain w legacy before → ∀ old, s.archived old before → ∃ req, w.valid old req
   progress : ∀ before, s.domain w legacy before → ∀ old, s.archived old before →
     ∀ req, w.valid old req → ∃ reply after, w.runs req before reply after ∧ w.outcome req reply = .success
   sound : ∀ before, s.domain w legacy before → ∀ old, s.archived old before →
     ∀ req, w.valid old req → ∀ reply after, w.runs req before reply after →
-      s.result w legacy before old req reply after
+      s.result invariant w legacy before old req reply after
 
 end ArchivedStore
 
@@ -108,12 +110,13 @@ inductive DataAccess (Surface : Type) : DataMode → Type (u + 1) where
   | readWritePreserving (s : ArchivedStore Surface) (migrate : s.Old → Surface → Prop)
       (w : s.Writer.{u}) (compatible : s.Old → Surface → Prop) : DataAccess Surface .readWritePreserving
 
-def DataAccess.Required {Surface : Type} {mode : DataMode} : DataAccess Surface mode → Prop
-  | .read s migrate => s.Covered ∧ s.Readable migrate
-  | .readWrite s migrate w => s.Covered ∧ s.Readable migrate ∧ s.Writable w none
-  | .writePreserving s w compatible => s.Covered ∧ s.Writable w (some compatible)
+def DataAccess.Required {Surface : Type} {mode : DataMode}
+    (invariant : Surface → Prop) : DataAccess Surface mode → Prop
+  | .read s migrate => s.Covered ∧ s.Readable invariant migrate
+  | .readWrite s migrate w => s.Covered ∧ s.Readable invariant migrate ∧ s.Writable invariant w none
+  | .writePreserving s w compatible => s.Covered ∧ s.Writable invariant w (some compatible)
   | .readWritePreserving s migrate w compatible =>
-      s.Covered ∧ s.Readable migrate ∧ s.Writable w (some compatible)
+      s.Covered ∧ s.Readable invariant migrate ∧ s.Writable invariant w (some compatible)
 
 def Deployment.Release.program (r : Deployment.Release) :
     PddCore.Program (PddCore.EffectProgram r.Op) := ⟨r.Input, r.Output, r.run⟩
@@ -149,6 +152,10 @@ structure DeploymentPlan (cfg : Config) where
       (fun pin => ⟨pin.release, pin.sha256⟩) = some policy.identity.before
   atomic : policy.Program → PddEvolution.AtomicFamily.{a,b,c,d,1,f,0,h}
   provider : ∀ p, (atomic p).Context = frozen.Provider
+  /-- Project the actual update machine's durable image into the storage
+      observed by the reviewed current release. -/
+  storage : (p : policy.Program) → (ctx : (atomic p).Context) →
+    ((atomic p).model ctx).State → frozen.loaded.current.Storage
   data : (p : policy.Program) → (atomic p).Context →
     (entry : DataSupport) → entry ∈ frozen.support.data → DataAccess.{1} cfg.state entry.mode
   coexists : (p : policy.Program) → (atomic p).Context →
@@ -163,14 +170,26 @@ def support := plan.frozen.support
 def archives (program : plan.policy.Program) (context : (plan.atomic program).Context) :=
   plan.frozen.loaded.archives (cast (plan.provider program) context)
 
+/-- Check every reachable post-switch image, even on interruption or a lost
+    reply. This is independent of any policy for opening pre-switch data. -/
+def PreservesInvariant (program : plan.policy.Program) : Prop :=
+  ∀ context,
+    let model := (plan.atomic program).model context
+    ∀ world, PddEvolution.Reachable model.system world →
+      (model.spec.completed world ∨ ∃ value, model.spec.after world value) →
+        let image := plan.storage program context world
+        let observes := plan.frozen.loaded.current.observe
+        (∃ state, observes state image) ∧ ∀ state, observes state image → cfg.invariant state
+
 structure Supported (program : plan.policy.Program) : Prop where
   predecessor : ∀ context, ∃ past ∈ plan.archives program context,
     plan.support.history.getLast? = some past.pin ∧
     HEq ((plan.atomic program).model context).previous past.epoch.model.system ∧
     HEq ((plan.atomic program).model context).cut past.epoch.exit
+  invariant : plan.PreservesInvariant program
   data : ∀ context entry member,
     let access := plan.data program context entry member
-    access.Required ∧ ∃ past ∈ plan.archives program context, past.pin = entry.pin ∧
+    access.Required cfg.invariant ∧ ∃ past ∈ plan.archives program context, past.pin = entry.pin ∧
       access.Attached past plan.frozen.loaded.current
   concurrent : ∀ context pin (member : pin ∈ plan.support.concurrent),
     ∃ past ∈ plan.archives program context, past.pin = pin ∧

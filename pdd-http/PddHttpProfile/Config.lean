@@ -8,6 +8,9 @@ structure Config where
   /-- Specify the actual surface type, e.g. `some storage.state`, to require
       state transitions for every operation, even with an empty generator list. -/
   state : Option Type := none
+  /-- The reviewed predicate is fixed before the handler and its model are
+      written. Only the stateless (Unit) case has a default. -/
+  invariant : state.getD Unit → Prop := by exact fun (_ : Unit) => True
   /-- Observations made public by a transaction at its linearization point. -/
   event : Type := Empty
 

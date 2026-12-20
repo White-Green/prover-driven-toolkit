@@ -30,6 +30,7 @@ private def setting (cfg : Syntax) : CommandElabM (String × Option String) := l
     let cfg := name.toString
     return (s, some ("namespace PddHttp.Generated\n" ++
       "abbrev Surface := " ++ a ++ "\nabbrev Event := " ++ b ++ "\n" ++
+      "def surfaceInvariant : Surface → Prop := " ++ cfg ++ ".invariant\n" ++
       "example : some Surface = " ++ cfg ++ ".state := rfl\n" ++
       "example : Event = " ++ cfg ++ ".event := rfl\nend PddHttp.Generated\n"))
 
@@ -91,6 +92,7 @@ private def obligations (selected : List String) (fields : String) (stateful typ
   let surface := if stateful then "" else "{Surface : Type} "
   let transition := if stateful then
     "  serial : model.Concurrent program
+  reviewedInvariant : model.invariant = surfaceInvariant
   transitions : PddHttp.Transition.Refines EndpointSpec api model
 " else if secured then
     -- A status-only specification may still use an effectful SharedApplication.
@@ -169,6 +171,7 @@ def serviceOf (handle : RuntimeProgram Effect) : PddHttp.Service Event where
   Input := Input
   Op := Effect
   Surface := Surface
+  invariant := surfaceInvariant
   Output := PddHttp.StatusSpec.Output" ++ reply ++ "
   step := PddHttp.Transition.step EndpointSpec api
   handle := handle
@@ -179,6 +182,14 @@ def SharedApplication.service (app : SharedApplication model) :=
 theorem accepted (app : SharedApplication model) :
     model.Concurrent app.handle ∧ PddHttp.Transition.Refines EndpointSpec api model :=
   ⟨app.correct.serial, app.correct.transitions⟩
+
+theorem SharedApplication.valid (app : SharedApplication model) :
+    ∀ w, model.initial w → ∀ history final,
+      PddHttp.History.Run model.ops model.failed (model.dispatch app.handle) model.recover
+        0 [] w history final →
+      (∃ s, model.represents s final) ∧ ∀ s, model.represents s final → surfaceInvariant s := by
+  rw [← app.correct.reviewedInvariant]
+  exact app.correct.endpoints.required .invariant (by decide)
 " else "") ++ "
 end PddHttp.Generated
 namespace PddHttp.EntryPoint
@@ -213,6 +224,10 @@ structure RollingApplication (deployment : PddHttp.Rollout.DeploymentCheck)
   properties : Properties.OpenApiPropertiesHold
 
 variable {deployment : PddHttp.Rollout.DeploymentCheck} {rules : deployment.Rules}
+theorem RollingContract.preserves {program : RuntimeProgram Effect}
+    (h : RollingContract deployment rules program) :
+    deployment.Preserves (serviceOf program) := h.endpoints.preserves
+
 def RollingApplication.runtime (app : RollingApplication deployment rules Effect)
     (h : PddCore.FallibleEffectHandler Effect String) :=
   Runtime.ofEffectProgram h app.handle app.failureStatus app.failureAllowed
@@ -259,6 +274,10 @@ end PddHttp.Generated
 def elabInclude : CommandElab := fun stx => do
   let (path, stateConfig) ← setting stx[1]
   let selected ← selection stx[2]
+  -- A state predicate is part of the versioned specification, independent
+  -- of the optional list of HTTP checks.
+  let invName := (``SpecGenerator.invariant).toString
+  let selected := if stateConfig.isSome && !selected.contains invName then invName :: selected else selected
   unless ← PddCore.validateProjectPath path do throwErrorAt stx[1] "invalid OpenAPI path"
   let mut fields := ""
   if !stx[3].getArgs.isEmpty then
@@ -268,6 +287,10 @@ def elabInclude : CommandElab := fun stx => do
   let config := OpenApiApplicationConfig.statusOnly "PddHttp" "PddHttpProfile.Include" path
   let config := if stateConfig.isSome then config.withTransitions
       "PddHttp.Generated.Surface" "(PddHttp.Context PddHttp.Generated.Event)" else config
+  let config := if stateConfig.isSome then
+      { config with domainGeneration? := config.domainGeneration?.map fun d =>
+          { d with endpointSpecName := "OperationSpec" } }
+    else config
   let adapter := config.adapterConfig
   let doc ← adapter.readDocument
   let modules := (← getEnv).header.moduleNames
@@ -298,6 +321,12 @@ def elabInclude : CommandElab := fun stx => do
     let some (_, source) := files.find? (·.1 == config.layout.filePath leaf)
       | throwError "missing generated {leaf}"
     expansion := expansion ++ (← emit (path ++ "/" ++ leaf) source) ++ "\n"
+    if stateConfig.isSome && leaf == "EndpointSpec" then
+      expansion := expansion ++ (← emit (path ++ "/StateContract")
+        "namespace PddHttp.Generated
+def EndpointSpec := PddHttp.Transition.checked OperationSpec surfaceInvariant
+end PddHttp.Generated
+")
   if typed then
     expansion := expansion ++ (← emit (path ++ "/ReplyWire") (doc.replyWireLean config.layout.generatedNamespace)) ++ "\n"
   if doc.operations.any (fun op => op.security.any (!·.schemes.isEmpty)) then

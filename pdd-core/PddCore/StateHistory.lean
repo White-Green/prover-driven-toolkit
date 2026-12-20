@@ -39,6 +39,8 @@ private def audit (root : FilePath) (chain : List Node) (checkingBindings : Bool
     (contractRoots : List String := []) : IO Unit := do
   let cfg ← readConfig root
   let some first := chain.head? | throw <| IO.userError "missing initial state node"
+  ensure (chain.getLast!.invariant?.isSome == cfg.bindsInvariant)
+    "register an invariant binding exactly when the sealed state has an invariant"
   let historical ← originFiles root first
   let mut sources := historical
   for n in chain do
@@ -198,7 +200,7 @@ private def sealNode (chosen : Option String) : IO Unit := do
       ensure (parent.isNone || draft.isSome) "run pdd.spec next before changing a sealed state"
       Editable.prepare id parent
   else unless headMatches do normalizeDraft "." id
-  let node ← if headMatches then pure chain.getLast! else capture "." id parent
+  let node ← if headMatches then pure chain.getLast! else capture "." id parent cfg.bindsInvariant
   let path := manifestPath id
   if ← (FilePath.mk path).pathExists then
     ensure ((← IO.FS.readBinFile path) == jsonBytes (toJson node)) "cannot overwrite a sealed state node"

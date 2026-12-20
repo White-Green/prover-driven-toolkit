@@ -44,6 +44,12 @@ namespace Transition
 variable {Input State Event R Body : Type} [HasStatus R] [ResponseView R Body]
   (spec : Transition Input State Event Body)
 
+/-- Carry the reviewed state predicate on both sides of every committed
+    operation, including denials and operations whose response was lost. -/
+def checked (invariant : State → Prop) : Transition Input State Event Body :=
+  fun i before reply after ctx =>
+    invariant before ∧ invariant after ∧ spec i before reply after ctx
+
 /-- Forget the state only for status-level routing checks. The application
     certificate also requires `step` with the actual matched transition. -/
 def status (input : Input) (_ : Unit) (code : R) : Prop :=
@@ -94,6 +100,7 @@ structure Service (Event : Type) where
   Input : Type
   Op : Type → Type
   Surface : Type
+  invariant : Surface → Prop
   Output : Type
   step : History.Transaction Input Output Surface Event
   handle : Input → PddCore.EffectProgram Op Output

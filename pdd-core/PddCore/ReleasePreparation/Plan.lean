@@ -172,16 +172,19 @@ def migrationPath (nodes : List Node) (source : Head) : IO (List Node) := do
 def relationImports (source : Node) (edges : List Node) : List String :=
   (declPrefix source.node ++ ".State") :: edges.map (fun n => declPrefix n.node ++ ".FromParent")
 
-/-- Only intermediate logical values are existential. No intermediate binary
-    or database is required. A release with the same head gets equality. -/
+/-- Each witness must satisfy its own version's invariant, even when that
+    version never ran. Do not assume anything about the incoming old value.
+    No intermediate binary or database is required. An unchanged head gets equality. -/
 def relationDefinition (source : Node) (edges : List Node) (qualifier := "") : String := Id.run do
   let mut defs := []
   let mut previous := ""
   for (edge, i) in edges.zipIdx do
     let name := "through" ++ toString (i + 1)
     let next := qualifier ++ edge.migrate.getD ""
-    let expr := if i == 0 then next else
-      s!"fun old new => ∃ mid, {previous} old mid ∧ {next} mid new"
+    let valid := edge.invariant?.elim "" fun name => s!" ∧ {qualifier}{name} new"
+    let expr := if i == 0 then
+        if edge.invariant?.isNone then next else s!"fun old new => {next} old new{valid}"
+      else s!"fun old new => ∃ mid, {previous} old mid ∧ {next} mid new{valid}"
     defs := defs ++ [s!"private def {name} : {qualifier}{source.surface} → {qualifier}{edge.surface} → Prop :=\n  {expr}"]
     previous := name
   let target := edges.getLast?.getD source

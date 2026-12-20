@@ -6,16 +6,24 @@
 
 Put the surface state, allowed effect vocabularies and support policy in
 the reviewed application configuration. For example, after importing
-`PddPersistSQLite.Driver` and the module defining `State`, write
+`PddPersistSQLite.Driver` and the module defining `State.SurfaceState` and `State.invariant`, write
 
 ```lean
 def storage : PddPersist.Config where
-  state := State
-  drivers := [PddPersistSQLite.driver]
+  state := State.SurfaceState
+  invariant := State.invariant
+  drivers := [PddPersistSqlite.driver]
   compatibility := {
     data := [⟨.previous 1, .readWritePreserving⟩]
     concurrent := .previous 1 }
 ```
+
+The reviewed predicate applies to every supported read and committed write,
+including commits with an uncertain reply. The deployment plan supplies
+`storage` to project the update machine's worlds to the durable image.
+`Supported.invariant` requires a current interpretation and proves the predicate
+for every interpretation of each reachable post-switch image, even when
+the current version does not support opening pre-switch data.
 
 Only the interpreters selected by [setup](PddPersist/Setup.lean) are opened.
 Each adapter needs a membership proof for its driver. Use `Setup.sum` to

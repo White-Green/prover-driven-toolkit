@@ -478,8 +478,8 @@ private def fieldName (ctor : Expr) (index : Nat) : Option Name := do
     and the matching constructor field directly. A function returning the
     expected type regardless of the receiver cannot stand in for a field. -/
 private def verifyProjection (env : Environment) (config : ConstantInfo) (field : Name)
-    (surface : Expr) : IO Unit := do
-  let invalid := s!"{field} must be a direct Type-valued field of a non-parameterized structure"
+    (expectedType expected : Expr) (kind target : String) : IO Unit := do
+  let invalid := s!"{field} must be a direct {kind} field of a non-parameterized structure"
   let projection ← constant env field
   let some (.lam _ (.const receiver []) (.proj structureName index (.bvar 0)) _) := projection.value?
     | throw (IO.userError invalid)
@@ -492,9 +492,9 @@ private def verifyProjection (env : Environment) (config : ConstantInfo) (field 
   let actual := mkApp (mkConst field) (mkConst config.name)
   let .ok type := Kernel.check env {} actual
     | throw <| IO.userError s!"{field} cannot be applied to {config.name}"
-  ensure (Kernel.isDefEq env {} type (mkSort 1) matches .ok true) invalid
-  ensure (Kernel.isDefEq env {} actual surface matches .ok true)
-    s!"{field} applied to {config.name} must select the current surface state"
+  ensure (Kernel.isDefEq env {} type expectedType matches .ok true) invalid
+  ensure (Kernel.isDefEq env {} actual expected matches .ok true)
+    s!"{field} applied to {config.name} must select the current {target}"
 
 /-- Audit elaborated state declarations and registered positions in public contracts. -/
 private def verifyState (request : Json) : IO Unit := do
@@ -524,10 +524,28 @@ private def verifyState (request : Json) : IO Unit := do
     ensure ((← ownerOf env ci.name) == stateMod && ci.levelParams.isEmpty && equal ci.type type)
       s!"unexpected owner or type for {n}"
     roots := n.toName :: roots
+  -- Older nodes have no invariant. Once declared, every successor owns its
+  -- predicate and the dependency walk covers it even after it ceases to be head.
+  let invariantName := (ns ++ ".invariant").toName
+  let predicate := arrow surface (mkSort 0)
+  let hasInvariant := env.contains invariantName
+  if hasInvariant then
+    let ci ← constant env invariantName
+    ensure ((ci matches .defnInfo _) && (← ownerOf env invariantName) == stateMod &&
+      ci.levelParams.isEmpty && equal ci.type predicate)
+      s!"{invariantName} must be a definition of type SurfaceState → Prop in {stateMod}"
+    roots := invariantName :: roots
+  if node.node.startsWith StateHistory.archivePrefix || node.invariant?.isSome then
+    ensure (node.invariant? == (if hasInvariant then some invariantName.toString else none))
+      s!"seal {invariantName} with a matching invariant binding"
   if let some parent := node.parent then
     let migrate := node.migrate.get!.toName
     let ci ← constant env migrate
-    let old := mkConst ((StateHistory.declPrefix parent.node) ++ ".SurfaceState").toName
+    let parentNs := StateHistory.declPrefix parent.node
+    if node.node.startsWith StateHistory.archivePrefix then
+      ensure (hasInvariant || !env.contains (parentNs ++ ".invariant").toName)
+        s!"cannot drop the parent state invariant in {node.node}"
+    let old := mkConst (parentNs ++ ".SurfaceState").toName
     ensure ((ci matches .defnInfo _) && (← ownerOf env migrate) == (ns ++ ".FromParent").toName &&
       ci.levelParams.isEmpty && equal ci.type (arrow old (arrow surface (mkSort 0))))
       s!"{migrate} must define the migration relation between its registered parent and child"
@@ -540,7 +558,10 @@ private def verifyState (request : Json) : IO Unit := do
     let ci ← constant env b.name.toName
     ensure ((← ownerOf env ci.name) == b.module.toName) s!"unexpected owner for {ci.name}"
     match b.site with
-    | .projection field => verifyProjection env ci field.toName surface
+    | .projection field =>
+      verifyProjection env ci field.toName (mkSort 1) surface "Type-valued" "surface state"
+    | .invariant field =>
+      verifyProjection env ci field.toName predicate (mkConst invariantName) "predicate" "state invariant"
     | .argument index parameters target =>
       let some dom := binderDomain ci.type index
         | throw <| IO.userError s!"missing argument {index} of {b.name}"

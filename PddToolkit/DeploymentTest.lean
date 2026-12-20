@@ -72,4 +72,47 @@ example : ¬view.transaction (invoke view.version old) false (result migrate tru
 example (proof : view.Linearizable model) : ∃ s, view.represents s b :=
   proof.represented (actual.reachable (.initial rfl))
 
+def current : Service Bool where
+  Input := Unit
+  Op := Job
+  Surface := Bool
+  Output := Bool
+  invariant := fun s => s = true
+  step := fun _ s out t _ => out = s ∧ t = s
+  handle := fun _ => .pure true
+
+-- The failure in the trace is a committed migration. The resulting
+-- world admits a valid current projection even with the old call pending.
+example : view.ObservesInvariant b current Eq := by
+  intro s represented
+  change s = true at represented
+  exact ⟨⟨s, rfl⟩, fun t ht => ht.symm.trans represented⟩
+
+example : ¬view.ObservesInvariant b current (fun _ _ => False) := by
+  intro h
+  obtain ⟨_, impossible⟩ := (h true rfl).1
+  exact impossible
+
+-- One valid projection cannot excuse a second, invalid projection.
+example : ¬view.ObservesInvariant b current (fun _ _ => True) := by
+  intro h
+  exact Bool.noConfusion ((h true rfl).2 false trivial)
+
+-- At the migration commit, both the draining server and the incoming
+-- server have valid readings, even before the cutover transition.
+example {sc : Scenario} (checked : sc.plan.Checked) (safe : sc.Preserves)
+    {c} (reached : Deployment.Reach sc.plan.model c) (phase : c.phase = .migrating)
+    (applied : sc.job.applied sc.key c.world = true) :
+    ∃ s, sc.plan.view.represents s c ∧
+      ∀ e : Edition, ∃ t, sc.plan.observe e s t ∧ (sc.plan.service e).invariant t := by
+  obtain ⟨s, represented⟩ := checked.serial.represented reached
+  refine ⟨s, represented, fun e => ?_⟩
+  have active : c.phase.live e ∨ (e = .current ∧ sc.job.applied sc.key c.world = true) := by
+    cases e with
+    | original => exact .inl (.inr ⟨phase, rfl⟩)
+    | bridge => exact .inl (.inl (by rw [phase]; trivial))
+    | current => exact .inr ⟨rfl, applied⟩
+  obtain ⟨⟨t, observed⟩, valid⟩ := safe c reached e active s represented
+  exact ⟨t, observed, valid t observed⟩
+
 end PddHttp.Rollout.Test

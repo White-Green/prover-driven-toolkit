@@ -8,7 +8,8 @@ private inductive Op : Type → Type where
   | read : Op Nat
 
 private def driver : PddPersist.Driver := ⟨"counter", Op⟩
-private def cfg : PddPersist.Config := { state := Nat, drivers := [driver] }
+private def cfg : PddPersist.Config :=
+  { state := Nat, invariant := fun _ => True, drivers := [driver] }
 
 private def setup (openResult : IO (Except PddPersist.Failure (Except PddPersist.Failure Nat))) :
     PddPersist.Setup cfg Op :=

@@ -84,6 +84,14 @@ theorem Linearizable.represented {v : View rs PhaseT World State Event}
   obtain ⟨t, _, after⟩ := proof.replay a s root before _ c (Deployment.traceOfPrefix trace)
   exact ⟨t, after⟩
 
+/-- An active service must be able to read every interpretation of a
+    reachable world. If its projection is relational, every result must
+    satisfy that edition's own reviewed surface invariant. -/
+def ObservesInvariant (c : Deployment.Config rs PhaseT World)
+    (service : Service Event) (observe : State → service.Surface → Prop) : Prop :=
+  ∀ s, v.represents s c →
+    (∃ t, observe s t) ∧ ∀ t, observe s t → service.invariant t
+
 variable {old : Deployment.Epoch} {Old : Type}
 
 /-- PhysicalCarry checks the input, actor, revision, code, continuation and ID.
@@ -200,6 +208,15 @@ structure Scenario where
   job : Deployment.OneShot releases Key World Event
   key : Key
 
+/-- A draining server still owns its outstanding requests. The new
+    invariant starts at the durable migration commit, even if the reply
+    was lost or cutover has yet to start. A fresh current server is
+    covered by liveness even when no migration was needed. -/
+def Scenario.Preserves (sc : Scenario) : Prop :=
+  ∀ c, Deployment.Reach sc.plan.model c → ∀ e,
+    (c.phase.live e ∨ (e = .current ∧ sc.job.applied sc.key c.world = true)) →
+    sc.plan.view.ObservesInvariant c (sc.plan.service e) (sc.plan.observe e)
+
 structure Scenario.Valid {S : Type} (past : ArchivedRelease S) (now : ShippedRelease S)
     (sc : Scenario) : Prop where
   previousEpoch : sc.old = past.epoch
@@ -211,6 +228,7 @@ structure Scenario.Valid {S : Type} (past : ArchivedRelease S) (now : ShippedRel
   currentSurface : (sc.plan.service .current).Surface = S
   coexists : sc.plan.Coexists sc.old sc.revision sc.previous sc.translate sc.handoff sc.admission
   migrates : sc.plan.Migrates sc.job sc.key
+  preserves : sc.Preserves
 
 /-- Selected by load_archives when the release publishes an HTTP service. -/
 def profile (S : Type) : DeploymentProfile S where
@@ -272,6 +290,17 @@ structure Ready (rules : d.Rules) (service : Service Event) (denied : service.Ou
       (∃ w, d.scenario.plan.model.recover c.world w) ∧
       (∀ w, d.scenario.plan.model.recover c.world w →
         d.scenario.plan.view.represents s { c with world := w, pending := [] })
+
+/-- The registered service includes the predicate generated from the
+    reviewed config. A model-specific Rules.invariant cannot replace it. -/
+def Preserves (service : Service Event) : Prop :=
+  HEq (d.scenario.plan.service .current) service ∧ d.scenario.Preserves
+
+theorem Ready.preserves {d : DeploymentCheck} {rules : d.Rules} {service : Service Event}
+    {denied : service.Output → Prop} {selected : List SpecGenerator}
+    (ready : d.Ready rules service denied selected) : d.Preserves service := by
+  obtain ⟨_, _, _, valid⟩ := d.verified
+  exact ⟨ready.endpoint, valid.preserves⟩
 
 end DeploymentCheck
 

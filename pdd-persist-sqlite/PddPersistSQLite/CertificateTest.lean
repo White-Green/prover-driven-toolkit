@@ -198,9 +198,10 @@ private def guardedSmoke (path : System.FilePath) : IO Unit := do
 
 private def app : PddPersist.Config where
   state := Nat
+  invariant := fun _ => True
   drivers := [PddPersistSqlite.driver]
 
-example : driver ∉ ({ state := Nat } : PddPersist.Config).drivers := by
+example : driver ∉ ({ state := Nat, invariant := fun _ => True } : PddPersist.Config).drivers := by
   exact List.not_mem_nil
 
 private def startupSmoke (path : System.FilePath) : IO Unit := do

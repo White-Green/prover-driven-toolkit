@@ -69,22 +69,26 @@ private def suite (repo core : FilePath) : IO Unit := do
     "require pdd_core from " ++ core.toString.quote ++ "\n" ++
     "lean_lib State where\n  globs := #[.submodules `State]\n" ++
     "lean_lib Spec where\n  globs := #[.submodules `Spec]\n")
-  let config := r#"{"currentModule":"State.Current","currentNamespace":"State","aliases":["Book","BookshelfState"],
+  let originalConfig := r#"{"currentModule":"State.Current","currentNamespace":"State","aliases":["Book","BookshelfState"],
     "bindings":[{"module":"Spec.Spec","name":"Spec.initial","argument":0},
                 {"module":"Spec.Spec","name":"Spec.config","projection":"Spec.Settings.state"}]}"#
-  write "State/config.json" config
+  write "State/config.json" originalConfig
   write "Spec/Spec.lean" "import State.Current\nnamespace Spec\n
 structure Settings where
   label : String
   state : Type
-def config : Settings := ⟨\"test\", State.BookshelfState⟩
-def wrong : Settings := ⟨\"test\", Nat⟩
+  invariant : state → Prop
+def config : Settings := ⟨\"test\", State.BookshelfState, State.invariant⟩
+def wrong : Settings := ⟨\"test\", Nat, fun _ => True⟩
+def weakened : Settings := ⟨\"test\", State.BookshelfState, fun _ => True⟩
 def ignores (_ : Settings) : Type := State.BookshelfState
+def ignoresInvariant (_ : Settings) : State.BookshelfState → Prop := State.invariant
 def initial (s : State.BookshelfState) : Prop := s.books = []
 end Spec\n"
   let a := "structure Book where\n  title : String\nstructure BookshelfState where\n  books : List Book\n" ++
     "abbrev SurfaceState := BookshelfState\nabbrev DurableSurfaceState := SurfaceState\ndef durableSurfaceState (s : SurfaceState) := s\n"
-  let b := a.replace "title : String" "title : String\n  author : Option String"
+  let changed := a.replace "title : String" "title : String\n  author : Option String"
+  let b := changed ++ "def invariant (s : SurfaceState) : Prop := s.books.length ≤ 1024\n"
   write "State/State.lean" a
   discard <| PddCore.Archive.run (← PddCore.lakeExecutable) #["--offline", "update"] repo
   spec ["next", "--node", "A"]
@@ -98,6 +102,10 @@ end Spec\n"
   rejects ["next"] "differs from"
   write "State/State.lean" a
   spec ["next", "--node", "B"]
+  let binding := r#",{"module":"Spec.Spec","name":"Spec.config","invariant":"Spec.Settings.invariant"}"#
+  let config := (originalConfig.replace "\"BookshelfState\"]" "\"BookshelfState\",\"invariant\"]").replace
+    "]}" (binding ++ "]}")
+  write "State/config.json" config
   write "State/State.lean" b
   let stub ← IO.FS.readFile "State/FromParent.lean"
   write "State/FromParent.lean" (stub.replace "State.archive.A.SurfaceState" "SurfaceState" |>.replace "exact ?_" "exact True")
@@ -109,10 +117,22 @@ end Spec\n"
   discard <| PddCore.Archive.run (← PddCore.lakeExecutable) #["--offline", "build", "+State.FromParent"] repo
   spec ["seal"]
   spec ["check", "--base", "HEAD"]
+  let nodes ← PddCore.StateHistory.readChain "."
+  ensure (nodes.map (·.invariant?) == [none, some "State.archive.B.invariant"])
+    "invariant pin must start with the state version that introduced it"
+  write "State/config.json" (config.replace ",\"invariant\"]" "]")
+  rejects ["check"] "include invariant in the current state aliases"
+  write "State/config.json" (config.replace binding "")
+  rejects ["check"] "register an invariant binding"
+  write "State/config.json" (config.replace "\"projection\":" "\"invariant\":\"Spec.Settings.invariant\",\"projection\":")
+  rejects ["check"] "cannot specify both projection and invariant"
   for extra in ["\"argument\":0,", "\"parameters\":[],", "\"target\":\"durable\","] do
     write "State/config.json" (config.replace "\"projection\"" (extra ++ "\"projection\""))
     rejects ["check"] "A state projection cannot specify"
   for (input, replacement, expected) in [
+      ("Spec.config", "Spec.weakened", "must select the current state invariant"),
+      ("Spec.Settings.invariant", "Spec.ignoresInvariant", "direct predicate field"),
+      ("Spec.Settings.invariant", "Spec.Settings.label", "direct predicate field"),
       ("Spec.config", "Spec.wrong", "must select the current surface state"),
       ("Spec.Settings.state", "Spec.ignores", "direct Type-valued field"),
       ("Spec.Settings.state", "Spec.Settings.label", "direct Type-valued field"),
@@ -139,6 +159,10 @@ end Spec\n"
   let next ← IO.FS.readFile "State/FromParent.lean"
   ensure (next.contains "State.archive.B.SurfaceState" && next.contains "?_") "expected a fresh direct-parent migration"
   rejects ["check"] "unsealed state draft"
+  write "State/config.json" originalConfig
+  write "State/State.lean" changed
+  write "State/FromParent.lean" (next.replace "exact ?_" "exact True")
+  rejects ["seal"] "cannot drop the parent state invariant"
 
 def main : IO Unit := do
   let core ← IO.FS.realPath "."

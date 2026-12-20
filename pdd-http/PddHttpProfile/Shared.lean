@@ -207,7 +207,7 @@ def Claim (api : StatusSpec Input R) (program : Program Input Op R) : SpecGenera
   | .invariant =>
     ∀ w, m.initial w → ∀ history final,
       Run m.ops m.failed (m.dispatch program) m.recover 0 [] w history final →
-        ∃ t, m.represents t final ∧ m.invariant t
+        (∃ t, m.represents t final) ∧ ∀ t, m.represents t final → m.invariant t
   | .atomicity =>
     Linearizable m.ops m.failed (m.dispatch program) (fun _ _ _ => False) m.initial m.represents m.action
   | .linearizability => m.Concurrent program
@@ -280,7 +280,7 @@ theorem certify (api : StatusSpec Input R) (selected : List SpecGenerator)
     intro w hw history final run
     obtain ⟨s, represented⟩ := linear.2.1 w hw
     obtain ⟨t, _, same⟩ := linear.2.2 w s hw represented history final run
-    exact ⟨t, same, invariant t final same⟩
+    exact ⟨⟨t, same⟩, fun u => invariant u final⟩
   case atomicity =>
     exact ⟨linear.1, linear.2.1, fun w s hw represented history final run =>
       linear.2.2 w s hw represented history final (withoutRestarts run m.recover)⟩

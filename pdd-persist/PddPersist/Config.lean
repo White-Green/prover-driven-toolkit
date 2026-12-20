@@ -41,6 +41,8 @@ deriving Repr, DecidableEq, Lean.ToJson, Lean.FromJson
 
 structure Config where
   state : Type
+  /-- The reviewed predicate on this edition's surface state. -/
+  invariant : state → Prop
   drivers : List Driver := []
   compatibility : Compatibility := {}
 
