@@ -121,6 +121,18 @@ private theorem withoutRestarts
 
 variable (m : Shared Input State Op R)
 
+/-- The exact physical semantics used by the concurrent history proof. -/
+abbrev storeProtocol : StoreProtocol Op := ⟨m.ops, m.failed, m.recover⟩
+
+/-- A reviewed bootstrap must be covered by the certified application's
+    initial worlds, with its intended surface state. Existing stores also
+    require coverage of the corresponding deployment history. -/
+structure StartsAt (protocol : StoreProtocol Op) (world : protocol.ops.State)
+    (surface : State) : Prop where
+  same : protocol = m.storeProtocol
+  initial : m.initial (cast (congrArg (fun p => p.ops.State) same) world)
+  represents : m.represents surface (cast (congrArg (fun p => p.ops.State) same) world)
+
 /-- Every admitted predecessor has an implementation. For all scheduler
     labels at or above the current rank the candidate must satisfy the
     current endpoint relation. -/

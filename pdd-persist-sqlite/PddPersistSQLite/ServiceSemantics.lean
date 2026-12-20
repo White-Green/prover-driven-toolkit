@@ -1,6 +1,6 @@
 import PddCore.Application
 import PddPersist.Backend
-import PddPersistSQLite.Service
+import PddPersistSQLite.Driver
 
 namespace PddPersistSQLite.Service
 

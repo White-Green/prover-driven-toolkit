@@ -19,7 +19,9 @@ example (store : Service.StoreModel) (laws : Service.DurabilityLaws store)
     (h : store.run op before (.ok value) after) : Service.Committed op before value after :=
   laws.acknowledged h
 
-#pdd_check_trust [Service.referenceModel, Service.referenceDurability]
+#pdd_check_trust [Service.referenceModel, Service.referenceDurability,
+  Service.storeProtocol, Service.storeProtocol_step_iff,
+  Service.storeProtocol_failed_iff, Service.storeProtocol_recover_iff]
   allowing [propext, Classical.choice, Quot.sound]
 
 #pdd_check_trust [Service.durabilityModelExists, Service.DurabilityLaws.uncertain,
@@ -76,6 +78,38 @@ private theorem emptyValid : SQLiteFormal.DatabaseStateWellFormed empty := by
 
 private def ready := empty.withEmptyTable flags
 private def stored := ready.withRow flags.name ⟨flags, []⟩ flagRow
+
+-- Physical statement traces do not become application events. A lost
+-- acknowledgment can leave the table present; a rollback leaves it absent.
+private def createFlags : Service.Effect StatementResult :=
+  .transaction .exclusive (Service.TransactionProgram.execute {statement := .createTable flags} .migrate)
+
+example (ctx : PddCore.InvocationMeta) :
+    Service.storeProtocol.ops.Event = Empty ∧
+    Service.storeProtocol.ops.step ctx createFlags emptyDatabase (.changed 0) ready [] ∧
+    Service.storeProtocol.failed ctx createFlags emptyDatabase ready [] ∧
+    Service.storeProtocol.failed ctx createFlags emptyDatabase emptyDatabase [] := by
+  have run : Service.Committed createFlags emptyDatabase (.changed 0) ready :=
+    (Service.CanReturn.createTable (table := flags) emptyValid
+      (by simp [empty]) (by decide) (by simp [flags])).committed .exclusive
+  exact ⟨rfl, Service.storeProtocol_step_iff.mpr ⟨run, rfl⟩,
+    Service.storeProtocol_failed_iff.mpr ⟨.inr ⟨_, run⟩, rfl⟩,
+    Service.storeProtocol_failed_iff.mpr ⟨.inl rfl, rfl⟩⟩
+
+example (ctx : PddCore.InvocationMeta) (error : PddPersist.Failure) :
+    ¬ Service.storeProtocol.failed ctx
+      (.transaction .exclusive (.abort error : Service.TransactionProgram Unit)) emptyDatabase ready [] := by
+  intro failed
+  rcases (Service.storeProtocol_failed_iff.mp failed).1 with changed | ⟨_, _, step⟩
+  · cases changed
+  · cases step with
+    | transaction _ _ _ _ _ _ run => cases run
+
+example (actor : PddCore.ActorId) :
+    Service.storeProtocol.recover actor ready ready ∧
+    ¬ Service.storeProtocol.recover actor ready emptyDatabase := by
+  exact ⟨Service.storeProtocol_recover_iff.mpr rfl,
+    fun h => by cases Service.storeProtocol_recover_iff.mp h⟩
 
 example : Service.CanReturn insertReadDrop ready (.selected ["id"] [flagRow]) empty := by
   have free : flags.name ∉ empty.schema.tables.map SQLiteFormal.TableSchema.name := by simp [empty]
@@ -217,8 +251,28 @@ private def startupSmoke (path : System.FilePath) : IO Unit := do
   let code ← invalid.run (fun _ _ => throw <| IO.userError "started with no database") []
   unless code != 0 do throw <| IO.userError "SQLite initialization failure ignored"
 
+private def storeStartupSmoke (path : System.FilePath) : IO Unit := do
+  let start := PddPersistSQLite.withStore (cfg := app) (.head _) path {}
+  let code ← start (fun (store : PddCore.StoreHandler Service.storeProtocol PddPersist.Failure) args => do
+    unless args == ["8081"] do throw <| IO.userError "lost server arguments"
+    let .ok (.changed 0) ← store.handler.run createFlags
+      | throw <| IO.userError "could not create table through the protocol handler"
+    return 7) ["8081"]
+  unless code == 7 do throw <| IO.userError "server exit code not propagated"
+  -- Opening an existing file must preserve the committed image.
+  let code ← start (fun store _ => do
+    let .ok (.selected ["id"] [{cells := [("id", .integer 7)]}]) ←
+        store.handler.run (.transaction .immediate insertReadDrop)
+      | throw <| IO.userError "reopening the store did not preserve a usable schema"
+    return 0) []
+  unless code == 0 do throw <| IO.userError "could not reopen the store"
+  let code ← PddPersistSQLite.withStore (cfg := app) (.head _) (path / "missing.sqlite3") {}
+    (fun _ _ => throw <| IO.userError "published a protocol handler after setup failure") []
+  unless code != 0 do throw <| IO.userError "store setup failure ignored"
+
 def smoke : IO Unit := IO.FS.withTempDir fun directory => do
   startupSmoke (directory / "startup.sqlite3")
+  storeStartupSmoke (directory / "store.sqlite3")
   guardedSmoke (directory / "guarded.sqlite3")
   let .ok db ← Service.Interpreter.openResult (directory / "service.sqlite3")
     | throw <| IO.userError "failed to open SQLite"

@@ -1,4 +1,5 @@
-import PddPersistSQLite.Contracts
+import PddPersistSQLite.Driver.Protocol
+import PddPersistSQLite.Service
 
 namespace PddPersistSQLite.Trusted
 
@@ -12,8 +13,7 @@ structure NativeView (StoreId : Type) where
   handle : Service.Interpreter → StoreId
   snapshot : StoreId → NativeWorld → StoreSnapshot
 
-def emptyDatabase : DatabaseState :=
-  { schema := { tables := [] }, tables := [] }
+abbrev emptyDatabase := PddPersistSQLite.emptyDatabase
 
 private def preservesOther (view : NativeView StoreId) (store : StoreId)
     (before after : NativeWorld) : Prop :=

@@ -158,11 +158,11 @@ structure SharedApplication (model : PddHttp.Shared Input Surface Effect" ++ rep
 
 variable {model : PddHttp.Shared Input Surface Effect" ++ reply ++ "}
 def SharedApplication.runtime (app : SharedApplication model)
-    (h : PddCore.FallibleEffectHandler Effect String) :=
-  Runtime.ofEffectProgram h app.handle app.failureStatus app.failureAllowed
+    (h : PddCore.StoreHandler model.storeProtocol String) :=
+  Runtime.ofEffectProgram h.handler app.handle app.failureStatus app.failureAllowed
 
 theorem sharedAccepted (app : SharedApplication model)
-    (h : PddCore.FallibleEffectHandler Effect String) :
+    (h : PddCore.StoreHandler model.storeProtocol String) :
     TransportCertificate (app.runtime h) ∧ SharedContract model app.handle ∧
       Properties.OpenApiPropertiesHold :=
   ⟨transportCertificate _, app.correct, app.properties⟩
@@ -198,7 +198,7 @@ open PddHttp.Generated HttpServer
   runServe (Runtime.ofEffectProgram handler app.handle app.failureStatus app.failureAllowed)
 ") ++ "
 def runShared " ++ surface ++ "{Effect : Type → Type} {model : PddHttp.Shared Input Surface Effect" ++ reply ++ "}
-    (app : SharedApplication model) (h : PddCore.FallibleEffectHandler Effect String) :
+    (app : SharedApplication model) (h : PddCore.StoreHandler model.storeProtocol String) :
     List String → IO UInt32 :=
   runServe (app.runtime h)
 end PddHttp.EntryPoint

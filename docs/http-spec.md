@@ -170,10 +170,23 @@ lake exe HttpApp 8080
 1. [状態履歴](history.md) に沿って初版を確定し、`pdd_config.history` を `.state` にします。これが既定値です。`State.Current` を import し、`PddPersist.Config.state` に現在の表層状態型を渡します。
 2. `drivers` で利用を認めるストアを指定します。例えば `[PddPersistSqlite.driver, PddPersistFilesystem.driver]` が許可されていても、SQLite だけを開けます。[ファイルシステム](../pdd-persist-filesystem/README.md) は現在、形式モデルを提供しています。複数のストアの原子性は個別に証明が必要です。
 3. 永続化する操作では [Shared](../pdd-http/PddHttpProfile/Shared.lean) で物理状態と表層状態の関係、過去版を含む実行可能な初期状態、許される状態遷移と復旧を指定します。実装側は `SharedApplication model` にプログラムと `SharedContract` の証明を渡します。`model.certify` は共通の証明から各項目を導きます。[共有ストアの例](../pdd-http/PddHttpProfile/SharedTest.lean) も参照してください。
-4. `setup : PddPersist.Setup storage Op` と `app : PddHttp.Generated.SharedApplication model` を組み合わせます。起動処理は例えば `def main := setup.run fun h => PddHttp.EntryPoint.runShared app (h.mapFailure classify)` です。`classify : PddPersist.Failure → String` はエラーを公開可能な分類に変換します。起動に失敗すれば HTTP は待ち受けを開始しません。
+4. `PddHttp.EntryPoint.runShared app` は、証明の `model.storeProtocol` と同じ成功・失敗・復旧規則を持つ `PddCore.StoreHandler` を要求します。SQLite の場合は下の例のように、人間が管理する起動処理で `PddPersistSQLite.withStore` を使います。接続に失敗すると HTTP は待ち受けを開始しません。
 5. [リリース準備](releases.md) を登録したら `history := .releases` を使い、検査に `--history` を付けます。実装履歴は `releases/` に、表層状態の履歴は `State/archive/` に保存します。`PddPersist.load_archives storage` はデプロイ用 Lean モジュールで使います。`release.lock` をそのモジュールの Lake 入力に含めてください。
 6. `compatibility` には旧版のデータに関する保証と同時稼働の対象を別々に指定します。下に HTTP と CLI の例があります。
 7. 移行元のない初回はストアを初期化します。次回からは人が登録した `plan : PddPersist.DeploymentPlan storage` に対して `migration : PddPersist.Migrate plan` を作り、`def main := PddPersist.Migrate.run migration` で実行します。旧版稼働中の移行、混在期間、新版のみの各段階を [更新の実行モデル](releases.md) と結び付けます。異なる世代の入力型や効果を共通の実行モデルへ変換する処理と証明はアプリ側で用意します。
+
+### SQLite を使う HTTP の起動
+
+証明側で `PddPersistSQLite.Driver.Protocol` を import し、`p := PddPersistSQLite.Service.storeProtocol` の `ops`、`failed`、`recover` を `Shared` にそのまま指定します。テーブル構成、表層状態との対応、各要求のトランザクションはアプリで決めます。失敗時にはロールバックと、同じ操作のコミット後に応答が失われた場合の両方を扱います。SQL 文の記録はコミットの証拠に残り、HTTP の公開イベントは空です。
+
+次の例では `storage.drivers` の先頭が SQLite で、`app : PddHttp.Generated.SharedApplication model` の物理モデルが上記の `p` に定義上等しいとします。起動モジュールで `PddPersistSQLite.Setup` を import します。
+
+```lean
+def main := PddPersistSQLite.withStore (cfg := storage) (.head _) "app.sqlite3" {} fun h =>
+  PddHttp.EntryPoint.runShared app (h.mapFailure fun failure => reprStr failure.kind)
+```
+
+新規 DB を受け付ける場合は、`model.StartsAt p PddPersistSQLite.emptyDatabase initialState` の証明を起動関数に要求できます。これにより、物理モデルの一致、空の DB が `model.initial` に含まれること、その DB が指定した表層状態を表すことを確認できます。既存 DB を使う場合は、対応する実行履歴から到達する状態が証明の対象に含まれることを別途確認してください。
 
 ### 永続化設定の状態型を直接検査する
 

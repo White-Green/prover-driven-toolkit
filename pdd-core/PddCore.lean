@@ -4,6 +4,7 @@ import PddCore.Runtime
 import PddCore.Program
 import PddCore.Application
 import PddCore.Protocol
+import PddCore.StoreHandler
 import PddCore.ProgramProtocol
 import PddCore.Transition
 import PddCore.Project

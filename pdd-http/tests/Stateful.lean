@@ -119,4 +119,28 @@ example : ¬ SharedContract { model with invariant := fun _ => True } program :=
   have bad : surfaceInvariant 0 := (congrFun h.reviewedInvariant 0).mp trivial
   exact Nat.lt_irrefl 0 bad
 
+example (h : StoreHandler model.storeProtocol String) : List String → IO UInt32 :=
+  PddHttp.EntryPoint.runShared app h
+
+example : model.StartsAt model.storeProtocol 1 1 :=
+  ⟨rfl, Nat.zero_lt_one, rfl, Nat.zero_lt_one⟩
+
+example : ¬model.StartsAt model.storeProtocol 0 0 := by
+  intro start
+  exact Nat.lt_irrefl 0 start.initial
+
+-- Keeping the operation type while changing any one of the adapter laws
+-- must not let a certificate for another physical model reach the server.
+example (_raw : FallibleEffectHandler Store String)
+    (_step : StoreHandler { model.storeProtocol with
+      ops := { model.ops with step := fun _ _ _ _ _ _ => False } } String)
+    (_failed : StoreHandler { model.storeProtocol with failed := fun _ {_} _ _ _ _ => False } String)
+    (_recovery : StoreHandler { model.storeProtocol with recover := fun _ _ _ => False } String) :
+    True := by
+  fail_if_success have _ := PddHttp.EntryPoint.runShared app _raw
+  fail_if_success have _ := PddHttp.EntryPoint.runShared app _step
+  fail_if_success have _ := PddHttp.EntryPoint.runShared app _failed
+  fail_if_success have _ := PddHttp.EntryPoint.runShared app _recovery
+  trivial
+
 end Counter

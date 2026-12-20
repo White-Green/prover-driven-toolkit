@@ -25,6 +25,25 @@ PddPersistSQLite.Service.Effect PddPersist.Failure` once opening succeeds.
 Pass `Service.Config` after the path to specify SQLite or schema settings.
 Opening a store does not run a schema migration.
 
+For a certified HTTP service use `withStore` in the reviewed entrypoint.
+It passes a `PddCore.StoreHandler Service.storeProtocol PddPersist.Failure`
+to the callback. The application supplies its program and proof. Only the
+adapter chooses the interpreter and its protocol.
+
+```lean
+def main := PddPersistSQLite.withStore (cfg := storage) (.head _) "app.sqlite3" {} fun h =>
+  PddHttp.EntryPoint.runShared app (h.mapFailure fun failure => reprStr failure.kind)
+```
+
+Import [PddPersistSQLite.Driver.Protocol](PddPersistSQLite/Driver/Protocol.lean)
+in proofs to use the same `ops`, `failed` and `recover` fields in the shared
+model. Success commits the submitted operation. Failure either preserves the
+database or loses the reply to that operation after commit. Recovery preserves
+the committed image. SQL traces witness the commit internally and emit no
+public application events. The native correspondence remains a trust
+assumption. A new file starts at `PddPersistSQLite.emptyDatabase`. Existing
+files require a separate argument about their history.
+
 ## Writing operations
 
 Use `Service.TransactionProgram.execute` with a bound statement. A statement

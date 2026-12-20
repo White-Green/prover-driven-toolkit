@@ -1,4 +1,5 @@
 import PddPersist.Upgrade
+import PddPersistSQLite.Service
 import PddPersistSQLite.ServiceSemantics
 
 namespace PddPersistSQLite

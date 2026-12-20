@@ -99,7 +99,7 @@ def app : SharedApplication model where
   failureAllowed := by intro endpoint _; cases endpoint; exact ⟨rfl, trivial⟩
   properties := ⟨{}⟩
 
-example (h : FallibleEffectHandler Op String) :
+example (h : StoreHandler model.storeProtocol String) :
     HttpServer.TransportCertificate (app.runtime h) ∧ model.Concurrent app.handle :=
   ⟨(sharedAccepted app h).1, app.correct.endpoints.required .linearizability (by decide)⟩
 

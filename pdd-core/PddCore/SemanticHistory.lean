@@ -20,6 +20,7 @@ def foundationVocabulary : List String := [
   "PddPersist.Runtime", "PddPersist.Refinement", "PddPersist.Backend", "PddPersist.Total",
   "PddPersist.Projection", "PddPersist.Durability", "PddPersist.Upgrade", "PddPersist.Deployment",
   "PddPersistSQLite.Configuration", "PddPersistSQLite.AST", "PddPersistSQLite.Service",
+  "PddPersistSQLite.Driver", "PddPersistSQLite.Driver.Protocol",
   "PddPersistSQLite.Transaction", "PddPersistSQLite.ServiceSemantics", "PddPersistSQLite.Contracts",
   "PddPersist.Evolution", "PddPersist.DeploymentProtocol", "PddPersist.Maintenance",
   "PddEvolution.Controller", "PddEvolution.Contract", "PddEvolution.History",

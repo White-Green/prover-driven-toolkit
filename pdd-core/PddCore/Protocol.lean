@@ -50,6 +50,13 @@ structure ProtocolSemantics (Op : Type -> Type) where
     List Event ->
     Prop
 
+/-- An adapter fixes all observable outcomes of each submitted operation.
+    A lost acknowledgement and a restart are separate scheduler transitions. -/
+structure StoreProtocol (Op : Type → Type) where
+  ops : ProtocolSemantics Op
+  failed : InvocationMeta → {α : Type} → Op α → ops.State → ops.State → List ops.Event → Prop
+  recover : ActorId → ops.State → ops.State → Prop
+
 /-- Lift ordinary sequential effect semantics into concurrent protocols. -/
 abbrev EffectSemantics.toProtocolSemantics
     (semantics : EffectSemantics Op) : ProtocolSemantics Op where
