@@ -32,5 +32,25 @@ jobs:
           ref: PDD_TOOLKIT_COMMIT # Replace with a reviewed 40-character toolkit commit ID.
           persist-credentials: false
       - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends elan zstd
-      - working-directory: pdd/pdd-core
-        run: lake exe PddCi ../../app github --editable App/Impl.lean App/Proof.lean
+      - name: Verify the candidate against the selected commits
+        working-directory: pdd/pdd-core
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CANDIDATE: ${{ github.base_ref == 'release' && github.event.pull_request.head.sha || github.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$HEAD_REPO" == "$GITHUB_REPOSITORY" ]]
+          fi
+          args=(--git --app ../../app --base "$BASE" --candidate "$CANDIDATE")
+          if [[ "${GITHUB_BASE_REF:-}" == main ]]; then
+            lake exe pdd.ci spec "${args[@]}"
+          else
+            [[ "${GITHUB_BASE_REF:-}" == release || "$GITHUB_REF" == refs/heads/release ]]
+            approved=$(git -C ../../app show-ref --verify --hash "refs/tags/pdd/request/$BASE")
+            [[ "$(git -C ../../app cat-file -t "$approved")" == commit ]]
+            git -C ../../app merge-base --is-ancestor "$approved" refs/remotes/origin/main
+            lake exe pdd.ci release "${args[@]}" --spec "$approved"
+          fi

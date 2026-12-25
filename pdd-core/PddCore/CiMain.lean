@@ -5,5 +5,5 @@ def main (args : List String) : IO UInt32 := do
     PddCore.Ci.run args
     return 0
   catch e =>
-    IO.eprintln s!"PddCi: {e}"
+    IO.eprintln s!"pdd.ci: {e}"
     return 1

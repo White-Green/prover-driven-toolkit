@@ -95,11 +95,6 @@ private def audit (root : FilePath) (chain : List Node) (checkingBindings : Bool
           ensure (standard dep.module.toString || allowed.contains dep.module.toString)
             s!"state module {m} imports unmanaged or future module {dep.module}"
 
-private def ensureNoDraft (exceptId : Option String := none) : IO Unit := do
-  for entry in ← readEntries "state" do
-    if (← entry.path.symlinkMetadata).type == .dir && some entry.fileName != exceptId then
-      ensure (← (entry.path / "node.json").pathExists) s!"unsealed state directory {entry.path}"
-
 private def previous : IO (List Node) := do
   if ← (← checkedPath "." ((← stateRoot ".") ++ "/head.json")).pathExists then readChain "." else return []
 
@@ -109,68 +104,8 @@ private def reportAliases (previous current : List String) : IO Unit := do
   if !added.isEmpty || !removed.isEmpty then
     IO.println s!"public state aliases: added {added}, removed {removed}"
 
-private def draftFiles (cfg : Config) (parent : Option Node) (id : String)
-    (legacy := false) : List GeneratedFile := Id.run do
-  let dir := nodeDir id
-  let ns := declPrefix id
-  let primary := FilePath.mk (dir ++ "/State.lean")
-  let exports := if cfg.aliases.isEmpty then "" else
-    "-- Declare the following public names in this state module before sealing.\n" ++
-    String.join (cfg.aliases.map fun name => "--   " ++ name ++ "\n") ++ "\n"
-  match parent with
-    | none => return [(primary, s!"namespace {ns}\n\n{exports}structure SurfaceState where\n  deriving DecidableEq\n\nabbrev DurableSurfaceState := SurfaceState\ndef durableSurfaceState (s : SurfaceState) := s\n\nend {ns}\n")]
-    | some p => do
-      let old := declPrefix p.node
-      -- Own each declaration in the new module so seal can audit its body.
-      -- @ retains the parent's implicit arguments, including type parameters.
-      let inherited := if legacy then exports else
-        String.join (cfg.aliases.map fun name => s!"abbrev {name} := @{old}.{name}\n")
-      return [(primary, s!"import {old}.State\n\nnamespace {ns}\n\n{inherited}abbrev SurfaceState := {old}.SurfaceState\nabbrev DurableSurfaceState := {old}.DurableSurfaceState\nabbrev durableSurfaceState := {old}.durableSurfaceState\n\nend {ns}\n"),
-        (dir ++ "/FromParent.lean", s!"import {ns}.State\nimport {old}.State\n\nnamespace {ns}\n\ndef migrate (before : {old}.SurfaceState) (after : SurfaceState) : Prop := by\n  exact ?_\n\nend {ns}\n")]
-
 private def next (chosen : Option String) : IO Unit := do
-  let cfg ← readConfig "."
-  let parent := (← previous).getLast?
-  if (← stateRoot ".") == "State" then return ← Editable.next cfg parent chosen
-  let draft ← checkedPath "." "state/draft.json"
-  let record ← if ← draft.pathExists then some <$> loadJson draft else pure none
-  let mut pending := []
-  for entry in ← readEntries "state" do
-    if (← entry.path.symlinkMetadata).type == .dir && !(← (entry.path / "node.json").pathExists) then
-      pending := entry.fileName :: pending
-  ensure (pending.length ≤ 1) s!"multiple unsealed state nodes: {pending}"
-  let id ← match record with
-    | some r => do
-      let id ← asString (← field r "node")
-      ensure ((← field r "parent") == toJson (parent.map Node.head)) s!"open draft {id} belongs to another parent"
-      pure id
-    | none => match pending.head? <|> chosen with
-      | some id => pure id
-      | none => do
-        let nonce ← IO.getRandomBytes 16
-        pure ("S_" ++ ((digest nonce).take 16).toString)
-  identifier id
-  ensure (chosen.all (· == id) && pending.all (· == id)) s!"resume existing state draft {id} first"
-  ensure (!(← (← checkedPath "." (manifestPath id)).pathExists)) s!"state node already sealed: {id}"
-  let files := draftFiles cfg parent id
-  let mut missing := []
-  for (path, contents) in files do
-    let file ← checkedPath "." (normalizePath path)
-    if !(← file.pathExists) then
-      missing := (path, contents) :: missing
-    else if record.isNone then
-      -- Older versions wrote the two sources first. Recover only an intact
-      -- template with the expected parent. Never replace an edited draft.
-      let actual ← IO.FS.readFile file
-      ensure (actual == contents || (draftFiles cfg parent id true).lookup path == some actual)
-        s!"unrecorded edits to {path}; review the migration and run spec seal --node {id}"
-  if record.isNone then
-    ensure (pending.isEmpty || missing.length < files.length) s!"unrecognized state directory {id}"
-    -- Record the parent before creating sources. A retry fills missing files only.
-    writeGeneratedFiles [("state/draft.json", jsonString <| Json.mkObj
-      [("node", toJson id), ("parent", toJson (parent.map Node.head)), ("aliases", toJson cfg.aliases)])]
-  writeGeneratedFiles missing.reverse
-  IO.println s!"editing state node {id}"
+  Editable.next (← readConfig ".") (← previous).getLast? chosen
 
 private def sealNode (chosen : Option String) : IO Unit := do
   let cfg ← readConfig "."
@@ -193,13 +128,11 @@ private def sealNode (chosen : Option String) : IO Unit := do
       "draft belongs to another parent or node; reconcile the parent migration first"
     if let .ok aliases := d.getObjValAs? (List String) "aliases" then
       reportAliases aliases cfg.aliases
-  if dir == "State" then
-    if headMatches then
-      Editable.checkCurrent chain.getLast!
-    else
-      ensure (parent.isNone || draft.isSome) "run pdd.spec next before changing a sealed state"
-      Editable.prepare id parent
-  else unless headMatches do normalizeDraft "." id
+  if headMatches then
+    Editable.checkCurrent dir chain.getLast!
+  else
+    ensure (parent.isNone || draft.isSome) "run pdd.spec next before changing a sealed state"
+    Editable.prepare dir id parent
   let node ← if headMatches then pure chain.getLast! else capture "." id parent cfg.bindsInvariant
   let path := manifestPath id
   if ← (FilePath.mk path).pathExists then
@@ -226,11 +159,18 @@ private def compareBase (chain : List Node) (base : String) (tool : Option Strin
       "cannot detach the registered specification generator on a specification PR"
   let dir ← stateRoot "."
   let paths := ((← Commit.git root #["ls-tree", "-r", "--name-only", "-z", sha, "--", "state", "State"]).splitOn "\x00").filter (!·.isEmpty)
-  if paths.isEmpty then return
+  if paths.isEmpty then
+    ensure (chain.all (fun n => isArchivedId n.node)) "new state histories must use archive/"
+    return
   ensure (paths.contains (dir ++ "/head.json")) "base contains an incomplete or different state history"
   let data ← Commit.git root #["show", sha ++ ":" ++ dir ++ "/head.json"]
   let baseHead : Head ← IO.ofExcept <| (Json.parse data).bind fromJson?
-  ensure (chain.any (·.head == baseHead)) "sealed history does not descend from the base state head"
+  let _ :: added := chain.dropWhile (·.head != baseHead)
+    | throw <| IO.userError "sealed history does not descend from the base state head"
+  ensure (added.all (fun n => isArchivedId n.node)) "new state nodes must be sealed under archive/"
+  let editable := dir ++ "/State.lean"
+  if paths.contains editable then
+    ensure (← (← checkedPath "." editable).pathExists) s!"cannot remove {editable} from the specification"
   let baseCfg : Config ← IO.ofExcept <| (Json.parse (← Commit.git root #["show", sha ++ ":" ++ dir ++ "/config.json"])).bind fromJson?
   let cfg ← readConfig "."
   reportAliases baseCfg.aliases cfg.aliases
@@ -254,14 +194,7 @@ private def check (base : Option String) : IO Unit := do
   let current := chain.getLast!
   let dir ← stateRoot "."
   ensure (!(← (← checkedPath "." (dir ++ "/draft.json")).pathExists)) "unsealed state draft"
-  if dir == "State" then
-    Editable.checkLayout chain
-  else
-    ensureNoDraft
-    let ids := chain.map (·.node)
-    for entry in ← readEntries "state" do
-      if (← entry.path.symlinkMetadata).type == .dir then
-        ensure (ids.contains entry.fileName) s!"orphan state node {entry.fileName}"
+  Editable.checkLayout dir cfg chain
   ensure ((← IO.FS.readBinFile (← checkedPath "." (leanPath cfg.currentModule))) ==
     (aliasSource cfg current).toUTF8) "generated state alias does not agree with the head"
   let registration ← checkedPath "." "release.config.json"

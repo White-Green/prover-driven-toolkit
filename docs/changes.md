@@ -31,28 +31,27 @@
 ```
 
 ```powershell
-lake run pdd.generate
 lake run pdd.check --no-llm
 ```
 
-`App/Generated/` は生成器が管理します。生成した `Contracts.lean` の
-`App.HealthSpec` と `HttpServer.lean` の許可ステータスに意図した変更が現れるかを確認します。
-仕様と実装の PR を分ける場合は、ここで仕様と生成物を一緒にレビューできます。
+[Spec/Spec.lean](../pdd-http/templates/http/Spec/Spec.lean) の `PddHttp.include_openapi_spec` が、YAML を読み直して定理と HTTP の型を再構築します。
+生成結果は Lean の環境に入るので、仕様 PR では YAML と人が管理するソースの差分をレビューします。
+この例では [tests/Http.lean](../pdd-http/templates/http/tests/Http.lean) の `code == 204` とエラー文の `204 No Content` も、それぞれ `code == 200` と `200 OK` に変更します。
 この検査は仕様側のコンパイルとソースの規則を確認します。既存の実装が新仕様を満たすか、
 既存のクライアントが新しい応答を扱えるかは、別途確認が必要です。
 
 ### 2. 実装と証明を新仕様に合わせる
 
 この例では次の2行をそれぞれのファイルで変更します。
-LLM に作業を依頼するときは、承認済みの仕様と生成物を固定し、実装と証明を更新対象にします。
+LLM に作業を依頼するときは、承認済みの仕様と試験を固定し、実装と証明を更新対象にします。
 
 ```diff
---- App/Impl.lean
+--- LLMGenerated/Impl.lean
 -  | .health => .pure (.ok { response := .noContent })
 +  | .health => .pure (.ok { response := .ok })
---- App/Proof.lean
--  | health => exact ⟨.noContent, _, rfl, rfl, rfl, rfl⟩
-+  | health => exact ⟨.ok, _, rfl, rfl, rfl, rfl⟩
+--- LLMGenerated/Proof.lean
+-    | health => exact ⟨.noContent, _, rfl, rfl, rfl, rfl⟩
++    | health => exact ⟨.ok, _, rfl, rfl, rfl, rfl⟩
 ```
 
 ### 3. 全体を検査し、HTTP で確認する
@@ -64,9 +63,7 @@ lake exe AppHttp 8080
 ```
 
 全体検査では実装と証明をビルドし、登録した宣言の依存公理も監査します。
-雛形の `pdd.check` は最初に生成物の一致を確認します。生成物が古いというエラーが出たら
-`lake run pdd.generate` で再生成し、差分を確認してから再検査してください。
-CI では先に再生成せずに `pdd.check` を実行すると、生成し忘れを検出できます。
+`lake test` は実際のサーバーを起動し、`GET /health` で更新後のステータスを確認します。
 
 起動中の旧サーバーがあれば停止してから新版を起動し、別のターミナルで
 `curl.exe -i http://127.0.0.1:8080/health` を実行します。この例の期待値は 200 と空の本文です。
@@ -75,13 +72,13 @@ CI では先に再生成せずに `pdd.check` を実行すると、生成し忘�
 ### 変更内容ごとの注意点
 
 - パスだけを変える場合は、同じ操作の `operationId` を維持すると、生成される入力のコンストラクタ名も維持できます。新旧のパスを実際に呼び出して確認します。
-- 操作を追加する場合は、一意な `operationId`、操作の定理、成功・失敗時の応答を書きます。再生成後は `App/Impl.lean` と `App/Proof.lean` の分岐を追加し、`App/Service.lean` の失敗時の証明も確認します。
-- この雛形で初めて JSON の応答本文を返す場合は、`App/Spec.lean` のエンコード処理と `App/Tooling/Main.lean` の出力型・生成設定も変更します。本文の内容に要求があれば `App/Contract.lean` で何を検査するかも確認します。
+- 操作を追加する場合は、一意な `operationId`、操作の定理、成功・失敗時の応答を書きます。`LLMGenerated/Impl.lean` と `LLMGenerated/Proof.lean` の分岐を追加し、失敗時の証明も確認します。
+- 初めて JSON の応答本文を返す場合は、OpenAPI に応答の schema を追加します。操作とステータスに対応する `PddHttp.Generated.Properties.Reply` のコンストラクタを使い、本文の条件を `x-pdd.leanStatement` に書きます。[型付きの応答](http-spec.md) も参照してください。
 
 ## 永続化を使うアプリの更新順
 
 1. 人が `main` から分岐します。表層状態が変わる場合は [状態版の追加](history.md) を先に行います。
-2. OpenAPI と仕様を更新し、`lake run pdd.generate` で再生成します。状態履歴がある場合は `lake exe pdd_core/PddHistoryTool spec check --base <マージ先のコミット>` を実行します。続けて `lake run pdd.check --no-llm` を実行し、仕様と生成物を一緒にレビューします。
+2. OpenAPI と仕様を更新します。状態履歴がある場合は `lake run pdd.spec check --base <マージ先のコミット>` を実行します。続けて `lake run pdd.check --no-llm` を実行し、変更された契約と試験をレビューします。
 3. 仕様 PR を必要なだけマージし、採用する仕様と稼働版に対応する Git コミットを固定します。
 4. リリース履歴がある場合は [リリース準備と移行](releases.md) に従います。実装と証明の編集先は `prepare` が作る版付きディレクトリです。
 5. アプリ固有のテストには新規 DB、旧版のデータ、更新中の中断・再開を含めます。実際の動作確認例は [SQLite の再起動試験](sqlite-quickstart.md) と [TODO の移行テスト](https://github.com/White-Green/pdd-todo-sample/blob/main/tests/README.md) にあります。

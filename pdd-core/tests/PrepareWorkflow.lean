@@ -106,13 +106,15 @@ private def suite (root core : FilePath) : IO Unit := do
   Commit.put repo "spec.txt" "approved API\n".toUTF8
   Commit.put repo "App/Spec.lean" ("import FixtureShared\nexample : FixtureShared.generation = 2 := rfl\n" ++
     "namespace App.Spec\ndef token : Bool := true\nend App.Spec\n").toUTF8
-  for (parent, name) in [("A", "B"), ("B", "C")] do
+  for short in ["B", "C"] do
     let previous ← readHead repo
-    let ns := declPrefix name
-    Commit.put repo (nodeDir name ++ "/State.lean")
-      s!"import state.{parent}.State\nnamespace {ns}\nabbrev SurfaceState := state.{parent}.SurfaceState\nabbrev DurableSurfaceState := SurfaceState\ndef durableSurfaceState (s : SurfaceState) := s\nend {ns}\n".toUTF8
-    Commit.put repo (nodeDir name ++ "/FromParent.lean")
-      s!"import {ns}.State\nnamespace {ns}\ndef migrate (old : state.{parent}.SurfaceState) (new : SurfaceState) := old = new\nend {ns}\n".toUTF8
+    let parent := declPrefix previous.node
+    let name := nodeId "state" short
+    Commit.put repo "state/State.lean"
+      s!"import {parent}.State\n\nabbrev SurfaceState := {parent}.SurfaceState\nabbrev DurableSurfaceState := SurfaceState\ndef durableSurfaceState (s : SurfaceState) := s\n".toUTF8
+    Commit.put repo "state/FromParent.lean"
+      s!"import state.State\n\ndef migrate (old : {parent}.SurfaceState) (new : SurfaceState) := old = new\n".toUTF8
+    inDirectory repo <| Editable.prepare "state" name (some previous)
     let node ← capture repo name (some previous)
     Commit.put repo (manifestPath name) (jsonBytes (toJson node))
     Commit.put repo "state/head.json" (jsonBytes (toJson node.head))
@@ -165,7 +167,8 @@ private def suite (root core : FilePath) : IO Unit := do
     ensure ((← field lock "base") == .str base && (← field lock "specCommit") == .str approved)
       "release did not pin the approved commits"
     let path : List Head ← IO.ofExcept <| lock.getObjValAs? (List Head) "path"
-    ensure (path.map (·.node) == ["A", "B", "C"]) "missing unreleased intermediate specification"
+    ensure (path.map (·.node) == ["A", "state.archive.B", "state.archive.C"])
+      "missing unreleased intermediate specification"
     -- Replay the prepared edition from the same workspace layout used by
     -- updateArchive. Neither the application nor the dependency has Git here,
     -- and the Lake package names differ from their development directories.

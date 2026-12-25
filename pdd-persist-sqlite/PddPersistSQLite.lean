@@ -2,7 +2,6 @@ import PddPersistSQLite.AST
 import PddPersistSQLite.Format
 import PddPersistSQLite.Contracts
 import PddPersistSQLite.Driver.Protocol
-import PddPersistSQLite.Project
 import PddPersistSQLite.ReleaseV1
 import PddPersistSQLite.Runtime
 import PddPersistSQLite.Service

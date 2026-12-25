@@ -10,15 +10,18 @@ private structure Edit where
   start : Nat
   stop : Nat
   source : String
+  generatorImports? : Option (List String) := none
 deriving FromJson
 
 /-- Positions come from the command elaborator, in the normalized UTF-8
     input buffer used by Lean's parser. Offsets must be ordered, disjoint
     and confined to the module body. -/
 private def applyEdits (path : String) (input : ByteArray) (start : Nat) (lines : String) :
-    IO String := do
+    IO (String × List String) := do
   let mut cursor := start
   let mut out := ""
+  let mut staged? : Option Bool := none
+  let mut generatorImports := []
   let entries := (lines.splitOn "\n").filter (!·.trimAscii.isEmpty)
   ensure (!entries.isEmpty) s!"No include expansion was produced for {path}"
   let chunk := fun a b => do
@@ -32,15 +35,26 @@ private def applyEdits (path : String) (input : ByteArray) (start : Nat) (lines 
     let command ← chunk edit.start edit.stop
     ensure (command.startsWith "PddHttp.include_openapi_spec")
       s!"Expansion in {path} does not refer to an OpenAPI command"
+    -- A staged command explicitly imports its runtime dependencies. Ordinary
+    -- commands rely on IncludedRuntime, so their import policies cannot mix.
+    let names := (edit.generatorImports?.getD []).eraseDups
+    let staged := !names.isEmpty
+    ensure (staged?.all (· == staged)) s!"mixed staged and ordinary OpenAPI commands in {path}"
+    staged? := some staged
+    ensure (names.length ≤ 2) s!"expected only OpenAPI configuration and profile imports in {path}"
+    for name in names do
+      discard <| leanName name
+      ensure (name != generator && name != runtime) s!"invalid OpenAPI generator import {name} in {path}"
+    generatorImports := (generatorImports ++ names).eraseDups
     out := out ++ (← chunk cursor edit.start) ++ "\n" ++ edit.source ++ "\n"
     cursor := edit.stop
-  return out ++ (← chunk cursor input.size)
+  return (out ++ (← chunk cursor input.size), generatorImports)
 
 /-- Re-elaborate the reviewed source from the staged commit with its own
     dependencies. The temporary output belongs to one invocation. The
     edition receives ordinary Lean definitions and no filesystem reader. -/
 def capture (root : FilePath) (path : String) (input : ByteArray) (start : Nat) :
-    IO String := withArchiveTempDir fun tmp => do
+    IO (String × List String) := withArchiveTempDir fun tmp => do
   let file ← checkedPath root path
   let moduleName ← leanName (leanModule path)
   let lake ← PddCore.lakeExecutable

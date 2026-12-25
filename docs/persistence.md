@@ -111,15 +111,17 @@ lake exe CounterSmoke
 
 ## 4. HTTP の要求をトランザクションにつなぐ
 
-雛形の `GET /health` は空のエフェクト型で動き、契約は結果が `.pure` になることを要求しています。永続化を使う経路を追加するときは、次の順で契約と配線を変更します。
+[HTTP の雛形](getting-started.md) にカウンターを追加し、SQLite だけを使って処理する場合の手順です。[状態を指定する設定例](http-spec.md) も参照してください。
 
-1. **HTTP 仕様を更新する。** `api/openapi.yaml` の対象操作に、応答と操作後の状態についての `x-pdd` の条件を書きます。`App/Tooling/Main.lean` の `stateType`、`operationContracts.binders`、結果の型と変換を対応させます。[TODO の設定例](https://github.com/White-Green/pdd-todo-sample/blob/main/PddTodo/Tooling/Main.lean) では `SurfaceState` を参照します。
-2. **論理操作を組み立てる。** `App/Spec.lean` で使用可能なエフェクトを宣言し、`App/Contract.lean` で実行前後の状態と応答が満たす条件を定義します。実装は [`PddPersist.execute`](../pdd-persist/PddPersist/Program.lean) で `StoreM spec` のプログラムを作れます。仕様と実装で同じ API 条件を共有し、仕様から実装を import しないようにします。
-3. **論理操作を SQL に変換する。** [`PddPersist.Compiler`](../pdd-persist/PddPersist/Backend.lean) の `compileOperation` で各操作を `Service.transaction .immediate program` などに対応させます。`compileProgram` は操作の戻り値の型を保ってプログラム全体を変換します。TODO の [Access.lean](https://github.com/White-Green/pdd-todo-sample/blob/main/PddTodo/Impl/Access.lean) では、必要なデータの読み出し、操作、書き込み、再読み出しを同じトランザクションで行います。
-4. **実行入口を接続する。** 人が管理する `App/Service.lean` で DB を開き、準備に成功したときだけ HTTP サーバーを起動します。生成サーバーの `effectType` に実行するプログラムのエフェクト型を指定し、`Runtime.ofEffectProgram` に `db.fallibleHandler`、実行プログラム、失敗時の応答とその証明を渡します。複数のエフェクトを使う [TODO の配線例](https://github.com/White-Green/pdd-todo-sample/blob/main/PddTodo/Generated/RuntimeConfig.lean) では `mapFailure` と `sum` を組み合わせています。変更元は [Composition/Runtime.lean](https://github.com/White-Green/pdd-todo-sample/blob/main/PddTodo/Composition/Runtime.lean) です。
-5. **検証対象を登録する。** `App/Tooling/Main.lean` のファイル区分と許可する import を更新し、[`PddPersistSQLite.ProjectConfig`](../pdd-persist-sqlite/PddPersistSQLite/Project.lean) の `contribution` を `Project.adapters` に加えます。証明対象と結び付ける `verifiedBindings` や `verificationTargets` はアプリ側で指定します。空の設定を登録しても永続化の正しさを示す定理は生成されません。[TODO の証明の登録例](https://github.com/White-Green/pdd-todo-sample/blob/main/PddTodo/Trust/Bindings.lean) を参照してください。
+1. **状態を登録します。** [状態の初版](history.md) を確定して `Config/PddConfig.lean` の `history` を `.none` から `.state` に変更します。`PddPersist.Config` の `drivers` に `PddPersistSQLite.driver` を登録し、HTTP 設定の `state` と `invariant` には永続化設定と同じ型と述語を使います。
+2. **操作の条件を書きます。** `api/openapi.yaml` の `x-pdd.leanStatement` には、加算時に `after.value = before.value + 1`、状態を変えない `/health` で `after = before` など、各応答と状態遷移の条件を書きます。共通の述語は `Spec/Spec.lean` に置きます。
+3. **SQLite の操作を実装します。** `LLMGenerated/Impl.lean` で、読み取りや書き込みを `PddPersistSQLite.Service.transaction` で組み立てます。論理操作を分ける場合は [`PddPersist.Compiler`](../pdd-persist/PddPersist/Backend.lean) の `compileOperation` で各操作をトランザクションに対応させます。[TODO の実装例](https://github.com/White-Green/pdd-todo-sample/blob/main/PddTodo/LLMGenerated/Impl/Access.lean) では、必要なデータの読み出し、操作、書き込み、再読み出しを同じトランザクションで行います。
+4. **証明を実装と結び付けます。** [SQLite の実行規則](../pdd-persist-sqlite/PddPersistSQLite/Driver/Protocol.lean) が定める `ops`、`failed`、`recover` を使い、`PddHttp.Shared` に初期状態や表層状態との対応を指定します。`LLMGenerated/Proof.lean` で `PddHttp.Generated.SharedApplication model` を構築します。空の DB を開く場合は、想定する初期値が実際の証明で扱われるよう `model.StartsAt` を要求できます。
+5. **実行入口を接続します。** `Entrypoint/Http.lean` で `PddPersistSQLite.Setup` を import し、`PddPersistSQLite.withStore` による接続成功後に `PddHttp.EntryPoint.runShared` へ証明済みアプリとハンドラーを渡します。DB の移行が必要な場合は [リリースの手順](releases.md) に従います。
 
-仕様変更時は `lake run pdd.generate` で再生成し、`lake run pdd.check --no-llm` で仕様を検査します。実装・証明の更新後は `lake run pdd.check`、`lake build`、`lake test` を実行します。実際の HTTP 経路からも同じ DB を使って書き込みと再起動後の読み出しを試します。
+複数のエフェクトを組み合わせる TODO では、[実行環境の構成](https://github.com/White-Green/pdd-todo-sample/blob/main/PddTodo/Composition/Runtime.lean) と [証明の登録](https://github.com/White-Green/pdd-todo-sample/blob/main/PddTodo/Trust/Bindings.lean) も確認してください。追加の検査は [`PddCore.Contribution`](../pdd-core/PddCore/Project.lean) に直接登録できます。
+
+仕様変更時は `lake run pdd.check --no-llm` で仕様を検査します。実装・証明の更新後は `lake run pdd.check`、`lake build`、`lake test` を実行します。実際の HTTP 経路からも同じ DB を使って書き込みと再起動後の読み出しを試します。
 
 ## 5. どこまで証明し、何を試験するか
 
@@ -136,7 +138,7 @@ lake exe CounterSmoke
 2. 旧形式の DB では、移行前の行を確認し、値を維持して空文字列のラベルを持つ行を用意します。SQLite だけを使うこの例では、変換と形式番号の更新を同じトランザクションで行えます。新形式で再実行した場合は既存のラベルを上書きしません。
 3. 初期値の 0 だけでなく、例えば 7 を格納した旧 DB で更新を試します。更新後の読み出しが `(7, "")` であること、ラベルを設定してから再起動してもその値が残ることを確認します。証明では、任意の到達可能な旧状態からの移行が `migrate` を満たすことを示します。
 
-実装例は TODO の [優先度を追加する処理](https://github.com/White-Green/pdd-todo-sample/blob/main/PddTodo/Impl/PersistenceRuntime.lean) と [表層状態を保ってテーブル名だけを変える試験用の移行](https://github.com/White-Green/pdd-todo-sample/blob/main/PddTodo/Impl/StorageUpgrade.lean) を比較できます。
+実装例は TODO の [優先度を追加する処理](https://github.com/White-Green/pdd-todo-sample/blob/main/PddTodo/LLMGenerated/Impl/PersistenceRuntime.lean) と [表層状態を保ってテーブル名だけを変える試験用の移行](https://github.com/White-Green/pdd-todo-sample/blob/main/PddTodo/LLMGenerated/Impl/StorageUpgrade.lean) を比較できます。
 
 ## ファイルに保存する場合
 

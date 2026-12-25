@@ -101,31 +101,32 @@ def identifier (s : String) : IO Unit := do
   discard <| leanName s
   ensure (!s.contains '.' && s != "_") s!"expected a single module identifier: {s}"
 
-/-- New projects use a stable editable State/ directory. Inspect actual
-    directory entries: on a case-insensitive volume pathExists cannot
-    distinguish this from the existing state/<node>/ layout. -/
+/-- Inspect directory entries because pathExists cannot distinguish the
+    two spellings of the state root on a case-insensitive volume. -/
 def stateRoot (root : FilePath) : IO String := do
   let names := (← readEntries root).map (·.fileName)
   ensure (!(names.contains "State" && names.contains "state"))
     "ambiguous state history: use either State/ or state/"
   return if names.contains "State" then "State" else "state"
 
-/-- Qualified ids distinguish the two layouts without changing any
-    previously sealed node's identity or compiled namespace. -/
+/-- New nodes use their full module prefix. Unqualified ids refer to
+    existing state/<id>/ nodes whose filenames and names are pinned. -/
 def archivePrefix := "State.archive."
 
-def nodeId (dir id : String) :=
-  if dir == "State" then archivePrefix ++ id else id
+def isArchivedId (id : String) : Bool :=
+  id.startsWith archivePrefix || id.startsWith "state.archive."
+
+def nodeId (dir id : String) := dir ++ ".archive." ++ id
 
 def checkId (dir id : String) : IO Unit := do
-  let short := (id.dropPrefix archivePrefix).toString
+  if dir == "state" && !id.contains '.' then return ← identifier id
+  let short := (id.dropPrefix (nodeId dir "")).toString
   identifier short
   ensure (nodeId dir short == id) s!"state node {id} does not belong to {dir}/"
 
-def nodeDir (id : String) :=
-  if id.startsWith archivePrefix then id.replace "." "/" else "state/" ++ id
 def declPrefix (id : String) :=
-  if id.startsWith archivePrefix then id else "state." ++ id
+  if isArchivedId id then id else "state." ++ id
+def nodeDir (id : String) := (declPrefix id).replace "." "/"
 def leanPath (mod : String) := mod.replace "." "/" ++ ".lean"
 def leanModule (path : String) := (path.dropEnd 5).toString.replace "/" "."
 def manifestPath (id : String) := nodeDir id ++ "/node.json"
@@ -144,11 +145,9 @@ def readConfig (root : FilePath) : IO Config := do
   let dir ← stateRoot root
   let cfg : Config ← IO.ofExcept <| fromJson? (← loadJson (← checkedPath root (dir ++ "/config.json")))
   for n in [cfg.currentModule, cfg.currentNamespace] do discard <| leanName n
-  ensure (!cfg.currentModule.startsWith "state." && !cfg.bindings.isEmpty)
-    "state config requires a generated module outside state/ and a public specification binding"
-  if dir == "State" then
-    ensure (!cfg.currentModule.toLower.startsWith "state." || cfg.currentModule == "State.Current")
-      "use State.Current or a generated module outside State/ for state aliases"
+  ensure (!cfg.bindings.isEmpty) "state config requires a public specification binding"
+  ensure (!cfg.currentModule.toLower.startsWith "state." || cfg.currentModule == dir ++ ".Current")
+    s!"use {dir}.Current or a generated module outside {dir}/ for state aliases"
   let all := ["SurfaceState", "DurableSurfaceState", "durableSurfaceState"] ++ cfg.aliases
   for n in all do discard <| leanName n
   ensure (all.eraseDups == all) "duplicate current state alias"
@@ -198,17 +197,6 @@ def capture (root : FilePath) (id : String) (parent : Option Head)
     migrate := parent.map fun _ => ns ++ ".migrate"
     invariant? := if bindInvariant then some (ns ++ ".invariant") else none }
 
-/-- Seal the same UTF-8 text bytes that Git stores under state/** eol=lf,
-    including drafts edited with a Windows editor. Never rewrite a sealed node. -/
-def normalizeDraft (root : FilePath) (id : String) : IO Unit := do
-  checkId (← stateRoot root) id
-  if ← (← checkedPath root (manifestPath id)).pathExists then return
-  for input in ← inputs root (nodeDir id) true do
-    let file ← checkedPath root input.path
-    let original ← IO.FS.readBinFile file
-    let some text := String.fromUTF8? original | throw <| IO.userError s!"Expected UTF-8 text in {input.path}"
-    if text.contains "\r\n" then IO.FS.writeBinFile file (text.replace "\r\n" "\n").toUTF8
-
 def Node.head (node : Node) : Head :=
   ⟨node.node, digest (jsonBytes (toJson node))⟩
 
@@ -232,6 +220,8 @@ def readChain (root : FilePath) : IO (List Node) := do
     let data ← IO.FS.readBinFile (← checkedPath root (manifestPath head.node))
     let node : Node ← IO.ofExcept <| fromJson? (← readJson data)
     ensure (node.head == head && data == jsonBytes (toJson node)) s!"invalid node manifest or pin for {head.node}"
+    ensure (isArchivedId node.node || !node.parent.any (fun p => isArchivedId p.node))
+      s!"cannot append a legacy state node after an archived node: {node.node}"
     -- The historical compiler is provenance, covered by the immutable head.
     -- The audit compiles the very same source again with the selected compiler.
     let observed ← capture root head.node node.parent node.invariant?.isSome

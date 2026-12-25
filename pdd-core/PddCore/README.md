@@ -26,8 +26,9 @@ Artifact classes are exclusive. Besides human-owned, deterministic generated,
 and untrusted LLM-owned files, Core supports externally pinned baselines whose
 immutability is enforced by the outer repository/release system.
 
-Run `lake exe PddCi --help` in a pinned `pdd-core` checkout for the standalone
-[CI verifier](Ci.lean). It accepts a GitHub event or explicit commit IDs.
+Run `lake exe pdd.ci --help` in a pinned `pdd-core` checkout for the standalone
+[CI verifier](Ci.lean). The workflow supplies the base and candidate commit
+IDs and, for a release, the approved specification commit.
 For a specification PR it runs the consumer's `lake run pdd.check --no-llm`.
 For a release it checks the approved Git tree or prepared edition, then runs
 `lake run pdd.check`, `lake build` and `lake test`. See the

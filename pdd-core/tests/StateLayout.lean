@@ -24,14 +24,21 @@ syntax (name := includeSpec) "PddHttp.include_openapi_spec " ident : command
   let some output ← IO.getEnv "PDD_EXPANSIONS" | return
   let value ← IO.FS.readFile "api/openapi.yaml"
   if value == "missing" then return
-  let entry := Json.mkObj [("start", toJson stx.getPos?.get!.byteIdx),
+  let stage := stx[1].getId
+  let extra := if stage == `stagedMetadata then
+      [("generatorImports", toJson ["Spec.Config", "Spec.Profile"])]
+    else if stage == `blankMetadata then [("generatorImports", Json.arr #[])]
+    else []
+  let name := if stage == `blankMetadata then "second" else "saved"
+  let entry := Json.mkObj (extra ++ [("start", toJson stx.getPos?.get!.byteIdx),
     ("stop", toJson (if value == "invalid" then 0 else stx.getTailPos?.get!.byteIdx)),
-    ("source", toJson ("def saved := " ++ value))]
-  IO.FS.writeFile output (entry.compress ++ "\n")
+    ("source", toJson ("def " ++ name ++ " := " ++ value))])
+  IO.FS.withFile output .append fun h => h.putStrLn entry.compress
 "#
   put "PddHttpProfile/IncludedRuntime.lean" "import Std\n"
   put "api/openapi.yaml" "31"
-  put "Spec/Spec.lean" "import PddHttpProfile.Include\r\n-- 日本語\r\nPddHttp.include_openapi_spec config\r\ndef preserved := 42\r\n"
+  put "Spec/Spec.lean" ("import PddHttpProfile.Include\r\n-- 日本語\r\nPddHttp.include_openapi_spec config\r\n" ++
+    "PddHttp.include_openapi_spec blankMetadata\r\ndef preserved := 42\r\n")
   put "Spec/Main.lean" "import Spec.Spec\ndef main : IO Unit := pure ()\n"
   put "State/config.json" r#"{"currentModule":"State.Current","currentNamespace":"State","bindings":[{"module":"Spec.Spec","name":"saved","argument":0}]}"#
   put "State/archive/A/State.lean" "namespace State.archive.A\nabbrev SurfaceState := Nat\nend State.archive.A\n"
@@ -49,15 +56,40 @@ syntax (name := includeSpec) "PddHttp.include_openapi_spec " ident : command
   let path := "ReleaseHistory/Frozen/Spec/Spec.lean"
   let source ← IO.FS.readFile (repo / path)
   ensure (source.contains "import PddHttpProfile.IncludedRuntime" && !source.contains "include_openapi_spec" &&
-    source.contains "def saved := 31" && source.contains "日本語" && source.contains "def preserved := 42")
+    source.contains "def saved := 31" && source.contains "def second := 31" &&
+    source.contains "日本語" && source.contains "def preserved := 42")
     "did not freeze the command at its UTF-8 source range"
   for replacement in ["missing", "invalid"] do
     put "api/openapi.yaml" replacement
     ensure (!(← (freeze ("ReleaseHistory." ++ replacement)).toBaseIO).isOk)
       s!"accepted {replacement} expansion"
+  put "api/openapi.yaml" "37"
+  put "Spec/Profile.lean" "def profileOnly := 0\n"
+  put "Spec/Config.lean" "import Spec.Profile\ndef configOnly := 0\n"
+  put "Spec/ProfileData.lean" "def runtimeData := 5\n"
+  let header := "import Spec.Config -- 構成\r\nimport PddHttpProfile.Include\r\n"
+  let command := "PddHttp.include_openapi_spec stagedMetadata\r\n"
+  let staged := header ++ "import Spec.ProfileData\r\nimport Spec.Profile\r\n" ++ command
+  for (name, input, expected) in [
+      ("MissingDirect", header ++ command, "missing direct OpenAPI generator import Spec.Profile"),
+      ("Mixed", staged ++ "PddHttp.include_openapi_spec config\n", "mixed staged and ordinary")] do
+    put "Spec/Spec.lean" input
+    match ← (freeze ("ReleaseHistory." ++ name)).toBaseIO with
+    | .ok _ => throw <| IO.userError s!"accepted {name} expansion"
+    | .error e => ensure (e.toString.contains expected) s!"{name}: expected {expected}, got {e}"
+  put "Spec/Spec.lean" (staged ++ "def preserved := runtimeData + 1\r\n")
+  discard <| freeze "ReleaseHistory.Staged"
+  let dir := repo / "ReleaseHistory/Staged/Spec"
+  let source ← IO.FS.readFile (dir / "Spec.lean")
+  ensure (!source.contains "PddHttpProfile" && !source.contains "include_openapi_spec" &&
+    source.contains "構成" && source.contains "def saved := 37" &&
+    source.contains "import ReleaseHistory.Staged.Spec.ProfileData" &&
+    !(← (dir / "Config.lean").pathExists) && !(← (dir / "Profile.lean").pathExists))
+    "staged generator imports were copied or a runtime import was lost"
   IO.FS.removeFile (repo / "api/openapi.yaml")
   IO.FS.removeFile (repo / "PddHttpProfile/Include.lean")
-  discard <| PddCore.Archive.run lake #["--offline", "build", "+ReleaseHistory.Frozen.Spec.Spec"] repo
+  discard <| PddCore.Archive.run lake #["--offline", "build",
+    "+ReleaseHistory.Frozen.Spec.Spec", "+ReleaseHistory.Staged.Spec.Spec"] repo
 
 private def suite (repo core : FilePath) : IO Unit := do
   let git := fun args => Commit.git repo args
@@ -164,9 +196,47 @@ end Spec\n"
   write "State/FromParent.lean" (next.replace "exact ?_" "exact True")
   rejects ["seal"] "cannot drop the parent state invariant"
 
+/-- Adopt a two-node history without changing its head, paths or pin. -/
+private def adoption (repo core : FilePath) : IO Unit := do
+  let write := fun name (s : String) => Commit.put repo name s.toUTF8
+  write "lean-toolchain" (← IO.FS.readFile (core / "lean-toolchain"))
+  let cfg := r#"{"currentModule":"state.Current","currentNamespace":"state","bindings":[{"module":"App.Api","name":"App.claim","argument":0}]}"#
+  write "state/config.json" (cfg.replace "state.Current" "State.Current")
+  rejects ["next"] "use state.Current"
+  write "state/config.json" cfg
+  write "state/A/State.lean" "namespace state.A\nabbrev SurfaceState := Nat\nend state.A\n"
+  let a ← PddCore.StateHistory.capture repo "A" none
+  let oldType := "import Std\n\nnamespace state.B\n\nabbrev SurfaceState := Nat\n\nend state.B\n"
+  let oldRelation := "import state.A.State\nimport state.B.State\n\nnamespace state.B\n\n" ++
+    "def migrate (s : state.A.SurfaceState) (t : SurfaceState) := s = t\n\nend state.B\n"
+  write "state/B/State.lean" oldType
+  write "state/B/FromParent.lean" oldRelation
+  let b ← PddCore.StateHistory.capture repo "B" (some a.head)
+  for node in [a,b] do
+    Commit.put repo (PddCore.StateHistory.manifestPath node.node) (jsonBytes (toJson node))
+  Commit.put repo "state/head.json" (jsonBytes (toJson b.head))
+  let edit := "import Std\nabbrev SurfaceState := Nat\n"
+  write "state/State.lean" (edit.replace "\n" "\r\n")
+  write "state/FromParent.lean" ("import state.A.State\nimport state.State\n" ++
+    "def migrate (s : state.A.SurfaceState) (t : SurfaceState) := s = t\n")
+  let chain ← PddCore.StateHistory.readChain repo
+  PddCore.StateHistory.Editable.checkLayout "state" (← PddCore.StateHistory.readConfig repo) chain
+  write "state/State.lean" (edit ++ "-- unsealed changes\n")
+  rejects ["next"] "differs from"
+  write "state/State.lean" edit
+  spec ["next", "--node", "C"]
+  let migration ← IO.FS.readFile "state/FromParent.lean"
+  ensure (migration.contains "import state.B.State" && migration.contains "state.B.SurfaceState" &&
+    migration.contains "exact ?_") "draft did not reference the immediate pre-archive parent"
+  ensure ((← PddCore.StateHistory.readHead repo) == b.head &&
+    (← IO.FS.readFile "state/B/State.lean") == oldType &&
+    (← IO.FS.readFile "state/B/FromParent.lean") == oldRelation)
+    "adoption rewrote a legacy state"
+
 def main : IO Unit := do
   let core ← IO.FS.realPath "."
   withWorkspace core expansion
   IO.println "verified frozen command expansion without the original external input"
+  withWorkspace core fun repo => inDirectory repo (adoption repo core)
   withWorkspace core fun repo => inDirectory repo (suite repo core)
   IO.println "verified editable state layout, typed migrations and linear history"

@@ -5,15 +5,20 @@ package http_app where
 
 require pdd_http from "../pdd/pdd-http"
 
+input_file openapi where
+  path := "api/openapi.yaml"
+
 lean_lib App where
+  globs := #[.submodules `Config, .submodules `Spec, .submodules `LLMGenerated]
+  needs := #[openapi]
 
 lean_exe PddProjectTool where
-  root := `App.Tooling.Main
+  root := `PddTool
   supportInterpreter := true
 
 @[default_target]
 lean_exe AppHttp where
-  root := `App.Generated.HttpMain
+  root := `Entrypoint.Http
 
 @[test_driver]
 script tests do

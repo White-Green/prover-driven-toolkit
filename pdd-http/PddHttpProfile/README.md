@@ -21,13 +21,16 @@ The package provides:
 - route, body/query decoding, response encoding, and HTTP server generation;
 - adaptation of a closed `EffectProgram` through package-owned handlers, so an
   application runtime need not expose an arbitrary `IO` callback;
-- generation of the executable `main` that invokes a reviewed runtime
-  configuration module;
-- `OpenApiApplicationConfig`, which standardizes generated artifact locations
-  while requiring the application to supply its projection, proof context,
-  failure mapping, and certificate statement explicitly;
-- `OpenApiAdapterConfig.contribution`, which exposes all HTTP-generated files,
-  policy checks, verification targets, and runtime targets to `PddCore.Project`.
+- `PddHttp.include_openapi_spec`, which elaborates the selected OpenAPI
+  document inside the importing module. Register the document as a Lake
+  input and keep the executable's short `main` in `Entrypoint/`.
+
+Use `PddHttp.spec_recommended` or a list of checks for a standard service.
+Applications that need their own request projection, credential release,
+or failure mapping can supply an imported `OpenApiApplicationConfig` with
+`using` and select the parts to elaborate in each module. The application
+then supplies its own contract and verification targets. Release preparation
+captures the expanded declarations of both forms.
 
 Application-specific logical state types and projection expressions are
 configuration inputs. `ApplicationRequestRenderConfig` and

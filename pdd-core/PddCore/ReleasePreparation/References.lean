@@ -133,6 +133,9 @@ private def pinnedChain (root : FilePath) (head : Head) : IO (List Node) := do
     let bytes ← read (manifestPath pin.node)
     let node : Node ← IO.ofExcept <| fromJson? (← readJson bytes)
     let ns := declPrefix pin.node
+    -- Plain IDs are a sealed prefix of an adopted lowercase history.
+    ensure (isArchivedId pin.node || !node.parent.any (fun p => isArchivedId p.node))
+      s!"A legacy state node cannot follow an archived state node: {pin.node}"
     ensure (node.head == pin && bytes == jsonBytes (toJson node) &&
         node.surface == ns ++ ".SurfaceState" && node.migrate == node.parent.map (fun _ => ns ++ ".migrate") &&
         node.invariant?.all (· == ns ++ ".invariant"))

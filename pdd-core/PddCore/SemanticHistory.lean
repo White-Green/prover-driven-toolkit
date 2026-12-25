@@ -16,7 +16,7 @@ open Lean
 def foundationVocabulary : List String := [
   "PddCore.Basic", "PddCore.Effect", "PddCore.Program", "PddCore.ProgramProtocol", "PddCore.Protocol",
   "PddCore.Application", "PddCore.Runtime", "PddCore.Transition",
-  "PddPersist", "PddPersist.Failure", "PddPersist.Program", "PddPersist.History",
+  "PddPersist", "PddPersist.Failure", "PddPersist.Program", "PddPersist.History", "PddPersist.ObservedCommit",
   "PddPersist.Runtime", "PddPersist.Refinement", "PddPersist.Backend", "PddPersist.Total",
   "PddPersist.Projection", "PddPersist.Durability", "PddPersist.Upgrade", "PddPersist.Deployment",
   "PddPersistSQLite.Configuration", "PddPersistSQLite.AST", "PddPersistSQLite.Service",
@@ -536,14 +536,14 @@ private def verifyState (request : Json) : IO Unit := do
       ci.levelParams.isEmpty && equal ci.type predicate)
       s!"{invariantName} must be a definition of type SurfaceState → Prop in {stateMod}"
     roots := invariantName :: roots
-  if node.node.startsWith StateHistory.archivePrefix || node.invariant?.isSome then
+  if StateHistory.isArchivedId node.node || node.invariant?.isSome then
     ensure (node.invariant? == (if hasInvariant then some invariantName.toString else none))
       s!"seal {invariantName} with a matching invariant binding"
   if let some parent := node.parent then
     let migrate := node.migrate.get!.toName
     let ci ← constant env migrate
     let parentNs := StateHistory.declPrefix parent.node
-    if node.node.startsWith StateHistory.archivePrefix then
+    if StateHistory.isArchivedId node.node then
       ensure (hasInvariant || !env.contains (parentNs ++ ".invariant").toName)
         s!"cannot drop the parent state invariant in {node.node}"
     let old := mkConst (parentNs ++ ".SurfaceState").toName

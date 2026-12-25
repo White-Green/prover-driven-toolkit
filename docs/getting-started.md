@@ -38,21 +38,16 @@ require pdd_http from "../pdd/pdd-http"
 ```
 
 これで `PddHttpProfile` と `PddCore` のモジュールをインポートできます。
-OpenAPI 生成と証明検査を使うには、アプリ側に何を生成・検査するかの設定も必要です。
 既存のプロジェクトなら [Lake の設定例](../pdd-http/templates/http/lakefile.lean) の
-`lean_lib`、2つの `lean_exe`、テスト用スクリプトを取り込み、`App`、`api`、`tests` を追加してください。
-既存の同名モジュールや実行ファイルがある場合は、名前と参照先を合わせます。
+`input_file openapi`、`lean_lib`、2つの `lean_exe`、テスト用スクリプトを取り込みます。
+[雛形](../pdd-http/templates/http) から `api/`、`Config/`、`Spec/`、`LLMGenerated/`、
+`Entrypoint/`、`PddTool.lean`、`tests/` を追加します。同名のモジュールや実行ファイルがある場合は名前と参照先を合わせます。
 
-`lake run pdd.generate` と `lake run pdd.check` は依存先の `pdd_core` が提供し、アプリが登録した
-`PddProjectTool` を起動します。状態・リリース管理用の `lake run pdd.spec` と `lake run pdd.release`
-も同じ仕組みで使えます。アプリへのスクリプトのコピーは不要です。
-
-本文のないステータスだけを返す例では、`OpenApiApplicationConfig.statusOnly` に
-アプリの名前空間、`Op` と `encode` を定義するモジュール、OpenAPI のパスを渡します。
-この設定では操作の `before` は `Unit`、`out` は `Std.Http.Status` です。
-状態を使う操作や独自の応答型には `OpenApiApplicationConfig` の各項目を設定します。
-仕様と実装を別ディレクトリに置く場合は、`ProjectSourcePolicy.additionalLeanRoots` に
-追加の検査対象を指定し、各ファイルの役割を `artifactRoots` に登録します。
+`Spec/Spec.lean` の `PddHttp.include_openapi_spec` が、ビルド中に OpenAPI を読み、入出力の型や検査する命題を定義します。
+`lean_lib` の `needs := #[openapi]` によって YAML の編集も再ビルドの対象になります。
+`lake run pdd.check` は依存先の `pdd_core` が提供し、アプリが登録した `PddProjectTool` を起動します。
+アプリへのスクリプトのコピーや、HTTP の生成ファイルをコミットする作業は不要です。
+状態や JSON の応答を追加する場合は [HTTP 仕様の設定](http-spec.md) を参照してください。
 
 空のプロジェクトで設定例をそのまま試すには、`pdd` の親で次を実行します。
 
@@ -76,13 +71,13 @@ lake run init ../../my-server
 Set-Location ../../my-server
 ```
 
-## 生成・検査・起動
+## 検査・起動
 
 どちらの方法でも、以後の作業場所は `my-server` です。
 
 ```powershell
 lake update
-lake run pdd.generate
+lake run pdd.check --no-llm
 lake run pdd.check
 lake test
 lake exe AppHttp 8080
@@ -92,11 +87,11 @@ lake exe AppHttp 8080
 ステータスが 204 で、本文が空であることを確認します。サーバーはループバックで待ち受けます。確認後は Ctrl+C で停止します。
 
 新規プロジェクトでまだ Git を初期化していない場合は、アプリのルートで次を実行します。
-`App/Generated/` と `lake-manifest.json` は検査の入力です。生成したものも含めて登録します。
+依存バージョンを確定した `lake-manifest.json` も一緒に登録します。
 
 ```powershell
 git init -b main
-git add .gitignore .gitattributes lean-toolchain lakefile.lean lake-manifest.json App api tests
+git add .gitignore lean-toolchain lakefile.lean lake-manifest.json api Config Spec LLMGenerated Entrypoint PddTool.lean tests
 git diff --cached --stat
 git commit -m "Create verified HTTP service"
 ```
@@ -106,10 +101,11 @@ git commit -m "Create verified HTTP service"
 | ファイル | 内容 |
 |---|---|
 | [api/openapi.yaml](../pdd-http/templates/http/api/openapi.yaml) | 経路、応答、`x-pdd.leanStatement` による操作の仕様 |
-| [App/Spec.lean](../pdd-http/templates/http/App/Spec.lean)・[App/Contract.lean](../pdd-http/templates/http/App/Contract.lean) | エフェクト、応答変換、実装と HTTP エンコードに求める条件 |
-| [App/Tooling/Main.lean](../pdd-http/templates/http/App/Tooling/Main.lean) | 生成対象、ファイルの役割、検査ルート、監査する宣言 |
-| [App/Impl.lean](../pdd-http/templates/http/App/Impl.lean)・[App/Proof.lean](../pdd-http/templates/http/App/Proof.lean) | 操作の実装と仕様を満たす証明 |
-| [App/Service.lean](../pdd-http/templates/http/App/Service.lean) | エラー時の応答と、証明した実装をサーバーに接続する処理 |
+| [Config/PddConfig.lean](../pdd-http/templates/http/Config/PddConfig.lean) | 状態履歴を使うかどうかと OpenAPI のパス |
+| [Spec/Spec.lean](../pdd-http/templates/http/Spec/Spec.lean) | YAML の読み込みと検査する定理の選択 |
+| [PddTool.lean](../pdd-http/templates/http/PddTool.lean) | 検査対象のプロジェクトを登録する入口 |
+| [LLMGenerated/Impl.lean](../pdd-http/templates/http/LLMGenerated/Impl.lean)・[Proof.lean](../pdd-http/templates/http/LLMGenerated/Proof.lean) | 要求の処理とその証明、エラー時の応答 |
+| [Entrypoint/Http.lean](../pdd-http/templates/http/Entrypoint/Http.lean) | 証明済みアプリをサーバーに接続する処理 |
 | [tests/Http.lean](../pdd-http/templates/http/tests/Http.lean) | `lake test` でサーバーを起動し、`GET /health` の成功を確認する試験 |
 
 雛形は状態に `Unit`、正常時の出力に `Std.Http.Status` を使い、外部効果を持ちません。

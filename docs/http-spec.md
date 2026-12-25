@@ -165,6 +165,25 @@ lake exe HttpApp 8080
 
 [型付き応答](../pdd-http/tests/Typed.lean) と [認証を伴う状態遷移](../pdd-http/tests/TypedCredentials.lean) の例があります。204 や実行時の失敗方針がステータスだけを返す応答には本文を指定できません。追加の import が必要な場合は仕様モジュールで明示します。
 
+### 独自の入出力や証明を使う場合
+
+TODO では、セッション Cookie や API キーの発行、失敗時の応答、HTTP と CLI が共有する操作型を扱います。操作型を参照する共通仕様を先に定義し、その後で各操作の定理を展開するため、同じコマンドで必要な部分を選択しています。
+
+```lean
+import PddHttpProfile.Include
+import PddTodo.Config.PddConfig
+import PddTodo.Config.OpenApi
+import PddTodo.Spec.Surface
+import Std.Http
+
+PddHttp.include_openapi_spec PddTodo.Config.http_config using PddTodo.Config.profile
+    [EndpointId, DomainRequest, DomainResponse]
+```
+
+`profile` は別モジュールで定義した `PddHttpProfile.OpenApiApplicationConfig` です。入力ファイルは常に `http_config.openapi_spec` から選びます。各モジュールには展開する宣言が使う型や共通仕様を先に import します。TODO の `Spec/Spec.lean` は `[OpenApiPropertyObligations]` を、`Entrypoint/Server.lean` は `[HttpServer]` を展開します。リリース準備時には展開後の Lean 宣言を保存します。
+
+`using` は生成する宣言を選ぶ低水準の形式です。`spec_recommended` の定理や状態不変条件の検査が自動で追加されるのは通常の形式です。独自の形式を使う場合、アプリ側で不変条件や並行実行を含む証明の検査対象を登録します。
+
 ## 永続化と更新
 
 1. [状態履歴](history.md) に沿って初版を確定し、`pdd_config.history` を `.state` にします。これが既定値です。`State.Current` を import し、`PddPersist.Config.state` に現在の表層状態型を渡します。

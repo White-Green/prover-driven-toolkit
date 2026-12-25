@@ -7,7 +7,7 @@
 
 [検査用 workflow](examples/pdd-verify.yml) と [実装依頼用 workflow](examples/pdd-request.yml) は
 [状態を持たない HTTP 雛形](../pdd-http/templates/http) 用です。
-検査はアプリの workflow から、固定した toolkit の [PddCi](../pdd-core/PddCore/Ci.lean) を直接呼びます。
+検査はアプリの workflow から、固定した toolkit の [pdd.ci](../pdd-core/PddCore/Ci.lean) を直接呼びます。
 LLM の起動、自動マージ、本番配布は接続先と権限設定が必要なため、ここでは接続方法を示します。
 [履歴を使うアプリ](#履歴を使うアプリ) では差分の判定と依存の取得方法も変わります。
 
@@ -33,42 +33,29 @@ lake exe pdd.ci release --git --app ../../app --base "$BASE" --spec "$APPROVED" 
 
 ## 利用側の workflow に書く処理
 
-`app/` にアプリ、`pdd/` にレビュー済みの toolkit を配置し、Lean が使える状態で次の1ステップを実行します。
-[検査用の YAML 全体](examples/pdd-verify.yml) には checkout と Lean のセットアップも含めています。
+[検査用の YAML 全体](examples/pdd-verify.yml) は、`app/` にアプリ、`pdd/` にレビュー済みの toolkit を取得します。PR は同じリポジトリから受け付け、[GitHub Actions の環境変数](https://docs.github.com/en/actions/reference/workflows-and-actions/variables) とイベント情報から検査対象を決めます。
 
-```yaml
-- working-directory: pdd/pdd-core
-  run: lake exe PddCi ../../app github --editable App/Impl.lean App/Proof.lean
-```
+- 仕様 PR では、`--base` に `main` の現在の先頭、`--candidate` に仮マージのコミットを渡します。
+- 実装 PR とマージ後の検査では、更新元の `release` のコミットに対応する保護タグ `pdd/request/<更新元のコミットID>` から承認済み仕様を取得します。タグがコミットを直接指し、そのコミットが `origin/main` の履歴に含まれることを確認してから `--spec` に渡します。
 
-`--editable` には、LLM に変更を許可する Lean ファイルをアプリのルートからの相対パスで列挙します。雛形の [ソースの区分](../pdd-http/templates/http/App/Tooling/Main.lean) と揃えます。アプリの設定を実行する前に変更範囲を判定できるよう、許可リストは workflow 側で指定します。履歴管理を使う場合は `--editable` とファイル名を `--history` に置き換えます。
-
-`github` は [GitHub Actions の環境変数](https://docs.github.com/en/actions/reference/workflows-and-actions/variables) と `GITHUB_EVENT_PATH` の JSON から検査するコミットを決めます。手元では同じ CLI にコミットを直接渡せます。いずれもアプリは検査対象を checkout した状態で、未コミットの変更がないことが必要です。
-
-```bash
-# pdd/pdd-core で実行。A, B, H, M は完全なコミット ID
-lake exe PddCi ../../app spec "$A" "$M" --editable App/Impl.lean App/Proof.lean
-lake exe PddCi ../../app release "$B" "$H" --editable App/Impl.lean App/Proof.lean
-```
-
-`release` は手元でも依頼タグと `origin/main` を照合します。作業中の確認はアプリで `lake run pdd.check` を実行します。
+手元でも同じ CLI にコミット ID を直接渡せます。アプリ側は検査対象を checkout し、未コミットの変更がない状態にします。作業中の検査にはアプリで `lake run pdd.check` を使います。
 
 ## どのコミットを検査するか
 
 | 契機 | 検査対象 | 成功の条件 |
 |---|---|---|
-| `main` 向け PR | マージ先 `A` とマージ予定のコミット `M` | 実装・証明に変更がなく、生成物が最新で `lake run pdd.check --no-llm` が通る |
+| `main` 向け PR | マージ先 `A` とマージ予定のコミット `M` | `LLMGenerated/` に変更がなく、`lake run pdd.check --no-llm` が通る |
 | `main` で `Request PDD implementation` を手動実行 | 現在の `release` の先頭 `B` と承認済み `main` の先頭 `S` | 専用の権限で軽量タグ `pdd/request/<B>` を `S` に作成できた |
-| `release` 向け PR | PR の先頭 `H` | `B` を含み、タグの指す `S` が `main` の履歴にあり、許可した2ファイル以外は `S` と同一。さらに全体検査・ビルド・HTTP 起動試験に成功 |
+| `release` 向け PR | PR の先頭 `H` | `B` を含み、タグの指す `S` が `main` の履歴にあり、`LLMGenerated/` 配下の Lean ファイル以外は `S` と同一。さらに全体検査・ビルド・HTTP 起動試験に成功 |
 | `release` へのマージ | push 前の `B` とマージ後の `T` | `H` と同じ条件を `T` で再検査。配布する場合はこの実行で作ったものだけを使う |
 
 `main` の PR では [GitHub の仮マージコミット](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request) を検査します。`release` の PR では実装者が準備したコミットそのものを検査するため `pull_request.head.sha` を取得します。どちらもマージ先の更新時に再検査を必須にします。
 
-例えば `GET /health` を 204 から 200 に変更したとき、`main` の検査では旧実装のままで構いません。`release` の検査では `App.accepted` と `App.serve` を含む証明と公理の監査まで行います。`lake build` と `lake test` でサーバーを起動し、実際の `/health` に接続し、2xx を確認します。正確なステータスは仕様と証明で検査します。経路や成功条件が違うアプリでは [起動試験](../pdd-http/templates/http/tests/Http.lean) も合わせてください。
+例えば `GET /health` を 204 から 200 に変更したとき、`main` の検査では旧実装のままで構いません。`release` の検査では `main` 関数と `PddHttp.Generated.accepted`、`PddHttp.Generated.sharedAccepted` の依存公理も監査します。`lake test` では実際の `/health` に接続し、[起動試験](../pdd-http/templates/http/tests/Http.lean) に指定したステータスを確認します。
 
 ## 初回の設定
 
-1. アプリ側で [セットアップと全体検査](getting-started.md) を済ませます。`lakefile.lean` の依存先を `../pdd/pdd-http` とし、`lean-toolchain`、`lake-manifest.json`、`App/Generated/` と初期の実装・証明を追跡します。生成物は LF で保存します。CI では `lake update` や `pdd.generate` を先に実行せず、コミットした内容を検査します。
+1. アプリ側で [セットアップと全体検査](getting-started.md) を済ませます。`lakefile.lean` の依存先を `../pdd/pdd-http` とし、`lean-toolchain`、`lake-manifest.json`、YAML、設定、仕様、初期の実装・証明、起動処理と試験を追跡します。CI ではコミットした依存を使い、`lake update` は実行しません。
 2. アプリの `.github/workflows/` に [pdd-verify.yml](examples/pdd-verify.yml) と [pdd-request.yml](examples/pdd-request.yml) を置きます。`init` は workflow を配置しません。
 3. `pdd-verify.yml` の2回目の checkout は toolkit を配置するためのものです。すでに同じ配置で依存を取得している場合はその手順を使えます。例のまま使う場合は `PDD_TOOLKIT_COMMIT` をレビュー済みの40桁のコミット ID に置き換えます。アプリ側の履歴と依頼タグの取得には `fetch-depth: 0` が必要です。
 4. `main` を既定ブランチにし、検査済みの同一コミットから `main` と `release` を開始します。初回のブランチ作成は Actions を有効にする前に済ませます。更新元のない push は検査を通りません。
@@ -82,7 +69,7 @@ lake exe PddCi ../../app release "$B" "$H" --editable App/Impl.lean App/Proof.le
 ### 権限とマージ条件
 
 - `main` と `release` は直接更新・強制更新・削除を禁止し、[ルールセット](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets) で PR、必須チェック `PDD verification`、マージ先が最新であることを要求します。例は同じリポジトリからの PR と通常のマージコミットを前提にします。マージキューを使う場合は `merge_group` の取得先と比較基点を別途定めます。
-- `main` は人のレビューを必須とし、追加コミット時に再承認を求めます。特に `.github/`、Lake 設定、ツールチェーン、`App/Tooling/`、`App/Contract.lean`、`App/Service.lean` は、検査条件や実行の入口を決めるため担当者を指定します。workflow 自体の変更を含むリリースは人が準備します。
+- `main` は人のレビューを必須とし、追加コミット時に再承認を求めます。特に `.github/`、Lake 設定、ツールチェーン、`PddTool.lean`、`Config/`、`Spec/`、`Entrypoint/` は、検査条件や実行の入口を決めるため担当者を指定します。workflow 自体の変更を含むリリースは人が準備します。
 - [Environment](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) `pdd-request` を保護し、実行元を `main` だけに制限します。ここだけに対象リポジトリの Contents 書き込み権限を持つ専用アカウントの `PDD_REQUEST_TOKEN` を置きます。タグ `pdd/request/*` の作成はその主体に限り、更新・削除の禁止は別ルールにして作成者にも適用します。ほかの保護ブランチのバイパス権は与えません。これらを強制できない環境では、管理者が保護された別の仕組みで依頼を登録し、自動マージは見送ります。
 - 検査ジョブは毎回新しい GitHub ホストランナーで、`contents: read`、`persist-credentials: false`、秘密情報なしで実行します。PR と配布で書き込み可能なキャッシュを共有しません。`pull_request_target` で PR の Lean や Lake スクリプトを実行しません。依頼用ジョブはアプリを取得せず、Git の参照だけを操作します。
 - **自動マージを有効にする前に、PR の作者が合否判定を変更できないようにします。** 同名のチェックが成功しただけでは、PR で workflow を書き換えた場合を区別できません。例えば別の保護リポジトリから強制する必須 workflow、または独立した GitHub App で `B/S/H` と固定された検査の成功を確認し、その結果を必須にします。LLM の出力を受け取る仲介側でも許可ファイルだけを採用し、LLM に workflow 更新・タグ操作・承認・配布の権限を渡しません。
@@ -91,13 +78,13 @@ lake exe PddCi ../../app release "$B" "$H" --editable App/Impl.lean App/Proof.le
 
 ### 人が仕様を承認して実装を依頼する
 
-1. `main` から分岐し、仕様と `lake run pdd.generate` の生成物を PR に含めます。検査後、人がレビューしてマージします。ここでは実装ジョブもリリースの保存も走りません。
+1. `main` から分岐し、OpenAPI、共通の仕様と試験の変更を PR に含めます。検査後、人がレビューしてマージします。ここでは実装ジョブもリリースの保存も走りません。
 2. 出荷したい時点で Actions の `Request PDD implementation` を `main` で実行します。登録時に `main` が進んでいれば依頼は失敗します。先頭を確認して再実行します。成功時は実行のサマリーに `B` と `S` が残ります。
 3. 同じ `B` への二重登録は失敗します。実装をやり直すときは同じ依頼を使います。仕様を撤回するときは旧 PR と自動マージを停止し、管理者の記録を残して依頼を失効させます。タグを付け替えて既存の緑のチェックを再利用しないでください。新しい依頼では新しい PR と検査が必要です。
 
 ### LLM が実装と証明を更新する
 
-以下の `git restore` は `--editable` を使う HTTP 雛形用です。`--history` の場合は [リリース準備](releases.md#3-更新元と採用する仕様を固定する) から進めてください。
+以下の `git restore` は、`LLMGenerated/` を使う HTTP 雛形用です。`--history` の場合は [リリース準備](releases.md#3-更新元と採用する仕様を固定する) から進めてください。
 
 依頼の成功を確認した仲介サービスが `B` と `S` を読み、隔離した作業領域を用意します。
 手動で試す場合も、以下は**未保存の変更がない使い捨ての新規クローン**で、リポジトリのルートから実行します。`git restore` は作業ツリーとインデックスを置き換えます。
@@ -110,12 +97,12 @@ S=$(git rev-parse --verify "refs/tags/pdd/request/$B^{commit}")
 git merge-base --is-ancestor "$S" refs/remotes/origin/main
 git switch -c "impl/$B" "$B"
 git restore --source="$S" --staged --worktree -- .
-git restore --source="$B" --staged --worktree -- App/Impl.lean App/Proof.lean
+git restore --source="$B" --staged --worktree -- LLMGenerated/
 ```
 
 `main` に残る初期実装が最新とは限らないため、`B` の実装・証明を出発点にします。
-LLM は `App/Impl.lean` と `App/Proof.lean` を更新し、`lake run pdd.check` と `lake build AppHttp` を通します。
-仲介サービスは変更をコミットして `release` 向け PR を作成します。PR 本文には `B`、`S` と依頼の実行 URL を残し、検査では [Git ツリーと保護タグ](../pdd-core/PddCore/Ci.lean) を参照します。更新元が進んでいたら古い依頼を停止し、新しい更新元から準備し直します。
+LLM は `LLMGenerated/Impl.lean` と `LLMGenerated/Proof.lean` やそのサブモジュールを更新し、`lake run pdd.check` と `lake build AppHttp` を通します。
+仲介サービスは変更をコミットして `release` 向け PR を作成します。PR 本文には `B`、`S` と依頼の実行 URL を残し、検査では [保護タグ](examples/pdd-verify.yml) と [Git ツリー](../pdd-core/PddCore/Ci.lean) を参照します。更新元が進んでいたら古い依頼を停止し、新しい更新元から準備し直します。
 
 ### マージ後に配布する
 
@@ -127,29 +114,25 @@ LLM は `App/Impl.lean` と `App/Proof.lean` を更新し、`lake run pdd.check`
 
 ## 履歴を使うアプリ
 
-TODO サンプルでは上の2ファイル判定を使うと、正当なアーカイブや移行証明の変更まで拒否します。依頼の `B/S` は共通にし、`PddCi` に履歴の検査を指定します。
+TODO サンプルでは、実装・証明に加えてアーカイブや移行関係も変わります。[状態の初版](history.md) と [初回配布の設定](releases.md) を済ませ、[検査用 workflow](examples/pdd-verify.yml) の共通引数に `--history` を追加します。
 
-```yaml
-- working-directory: pdd/pdd-core
-  run: lake exe PddCi ../../app github --history
+```bash
+args=(--git --app ../../app --base "$BASE" --candidate "$CANDIDATE" --history)
 ```
 
-[状態の初版](history.md) と [初回配布の設定](releases.md) ができてから使います。
-`--history` の仕様 PR は状態履歴を検査し、`--editable` のファイル差分制限は適用しません。実装・証明の変更を仕様 PR でも禁止する運用では、別途レビューまたはパス制限を設けます。
-
-`PddCi` は仕様 PR と実装 PR に応じて以下の検査を選択します。実装の準備と配布は別の段階で実行します。
+仕様 PR では状態履歴を検査します。`--history` は通常のディレクトリ差分制限と併用できないので、仕様 PR で実装・証明の変更を禁止する場合は別途パス制限を設定します。リリース時は登録済みの準備手順を再現し、版付きの編集対象と照合します。
 
 | 段階 | TODO サンプルで行う処理 |
 |---|---|
-| 仕様を書く | 表層状態を変えるごとに `lake run pdd.spec next`、`State.lean` と `FromParent.lean` の `migrate` を編集、`lake run pdd.spec seal`。その後 `lake run pdd.generate` |
+| 仕様を書く | 表層状態を変えるごとに `lake run pdd.spec next`、`State.lean` と `FromParent.lean` の `migrate` を編集、`lake run pdd.spec seal`。TODO 固有の生成物は `lake run pdd.generate` で更新 |
 | `main` 向け PR | マージ予定のツリーで `lake run pdd.spec check --base "$A"` と `lake run pdd.check --no-llm`。親が進んだら新しい親との移行関係を再レビュー |
-| 実装の準備 | `B` から切ったクリーンなブランチで `lake run pdd.release prepare --base "$B" --spec "$S"`。旧版を保存して仕様を取り込む準備コミットができる。LLM は `ReleaseHistory/E_…/PddTodo/` の `Impl` と `Proofs` を編集 |
+| 実装の準備 | `B` から切ったクリーンなブランチで `lake run pdd.release prepare --base "$B" --spec "$S"`。旧版を保存して仕様を取り込む準備コミットができる。LLM は `ReleaseHistory/E_…/PddTodo/LLMGenerated/` の `Impl` と `Proof` を編集 |
 | 実装 PR・マージ後 | `H` と `T` のそれぞれで `lake run pdd.release check --base "$B" --spec "$S"` を実行。続けて `lake run pdd.check`、`lake build`、`lake test`。`check-local` は手元での確認用 |
 | 配布 | `T` で `lake run pdd.release record-build` の結果を保存し、実際の各フェーズで `lake run pdd.release check-environment` に配布記録と独立に取得した観測結果を渡す |
 
 この運用では、以下の条件も満たします。
 
-- `prepare` にはコミットを作れる作業ブランチと Git の作成者名・メールアドレスが必要です。仕様入力は `release.config.json` の `specInputs` に従います。TODO では `api`、`state`、`PddTodo/Spec` です。複数の状態版を通る場合はその間の移行関係を合成します。旧実装を保存する回数は実装依頼の単位で決まります。
+- `prepare` にはコミットを作れる作業ブランチと Git の作成者名・メールアドレスが必要です。仕様入力は `release.config.json` の `specInputs` に従います。TODO では `api`、`state`、`PddTodo/Spec`、`PddTodo/Config`、`PddTodo/Entrypoint` などが対象です。複数の状態版を通る場合はその間の移行関係を合成します。旧実装を保存する回数は実装依頼の単位で決まります。
 - アプリの全履歴に加え、隣接する `../pdd` で更新元・更新先双方の依存コミットを参照できるようにします。`dependencies` は配布用の `commit` で固定し、Lake の Git 依存も両版分を用意します。例の2回目の checkout にも `fetch-depth: 0` を追加してください。依存を準備する認証付きジョブと候補コードを評価するジョブを分離します。CI が作業ツリーの `sha256` を取り直して承認済みの値を書き換えることは禁止します。
-- `PddCi` は固定した toolkit 内の `spec check` と `release check` の実装を直接呼びます。GitHub のイベントから得たコミットを基準に履歴の検査を行った後で、アプリの `pdd.check` と、実装版ではビルド・テストも実行します。履歴検査内でも生成器の実行などがあるため、検査ジョブに配布権限を渡しません。
+- `pdd.ci` は固定した toolkit 内の `spec check` と `release check` の実装を直接呼びます。GitHub のイベントから得たコミットを基準に履歴の検査を行った後で、アプリの `pdd.check` と、実装版ではビルド・テストも実行します。履歴検査内でも生成器の実行などがあるため、検査ジョブに配布権限を渡しません。
 - `original → mixed12 → migrating → mixed23 → current` の各段階で、稼働する役割とバイナリを照合します。単発処理の完了と保存状態も別途確認します。途中失敗からの再実行や切り戻しは、移行の進行状況と証明された手順に従います。

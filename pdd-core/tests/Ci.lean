@@ -5,11 +5,6 @@ open Lean System PddCore.Archive PddCore.Ci
 private def rejects (what : String) (action : IO α) : IO Unit := do
   ensure (!(← action.toBaseIO).isOk) s!"CI accepted {what}"
 
-private def pr (branch base head : String) (repo := "x/y") : Json :=
-  Json.mkObj [("pull_request", Json.mkObj [
-    ("base", Json.mkObj [("ref", .str branch), ("sha", .str base)]),
-    ("head", Json.mkObj [("sha", .str head), ("repo", Json.mkObj [("full_name", .str repo)])])])]
-
 private def suite (root : FilePath) : IO Unit := do
   let git := Commit.git root
   let put := fun path (text : String) => Commit.put root path text.toUTF8
@@ -17,8 +12,7 @@ private def suite (root : FilePath) : IO Unit := do
     discard <| git #["add", "."]
     discard <| git #["commit", "-qm", msg]
     Commit.resolve root "HEAD"
-  let editable := ["App/Impl.lean", "App/Proof.lean"]
-  let check := fun target => checkTree root target editable
+  let editable := ["LLMGenerated/Impl.lean", "LLMGenerated/Proof.lean"]
   discard <| git #["init", "-q", "-b", "main"]
   for (k, v) in [("user.name", "PDD test"), ("user.email", "test@example.invalid"),
       ("commit.gpgSign", "false"), ("core.autocrlf", "false")] do
@@ -26,58 +20,58 @@ private def suite (root : FilePath) : IO Unit := do
   for path in ["lakefile.lean", "lean-toolchain", "lake-manifest.json"] ++ editable do
     put path "initial\n"
   let base ← commit "release base"
-  put "App/Spec.lean" "approved\n"
+  put "Spec/Spec.lean" "approved\n"
   let spec ← commit "approved specification"
-  let mainPR ← githubTarget "pull_request" "x/y" spec (pr "main" base base)
-  ensure (mainPR == ⟨.spec, base, spec⟩) "main PR did not select the prospective merge"
-  check mainPR
-  checkDirectory root mainPR none "LLMGenerated"
-  rejects "a spec PR changing the implementation directory" (checkDirectory root mainPR none "App")
-  rejects "a missing specification hash" (gitRequest .release ["--base", base, "--candidate", spec])
-  rejects "conflicting policies" (gitRequest .spec
-    ["--base", base, "--candidate", spec, "--editable-dir", "App", "--history"])
-  rejects "a fork PR" (githubTarget "pull_request" "x/y" spec (pr "main" base base "fork/y"))
-  rejects "an unrelated branch" (githubTarget "pull_request" "x/y" spec (pr "other" base spec))
-  rejects "an empty edit list" (checkTree root mainPR [])
-  rejects "a build script as an editable file" (checkTree root mainPR ["lakefile.lean"])
+  let flags := ["--app", root.toString, "--base", base, "--candidate", spec]
+  let mainPR ← gitRequest (["spec", "--git"] ++ flags)
+  ensure (mainPR.scope == .spec && mainPR.policy == .directory "LLMGenerated") "unexpected defaults"
+  checkGit mainPR
+  let history ← gitRequest (["release", "--git", "--spec", spec, "--history"] ++ flags)
+  ensure (history.policy == .history && history.scope == .release spec) "history policy mismatch"
+  rejects "missing --git" (gitRequest ("spec" :: flags))
+  rejects "unknown command" (gitRequest (["push", "--git"] ++ flags))
+  rejects "missing specification" (gitRequest (["release", "--git"] ++ flags))
+  rejects "specification override on main" (gitRequest (["spec", "--git", "--spec", spec] ++ flags))
+  rejects "conflicting policies" (gitRequest
+    (["spec", "--git", "--editable-dir", "Custom", "--history"] ++ flags))
+  rejects "repeated --history" (gitRequest (["spec", "--git", "--history", "--history"] ++ flags))
+  rejects "a file allowlist" (gitRequest (["spec", "--git", "--editable", "x.lean"] ++ flags))
+  for path in ["", ".git", "lakefile.lean", "Dir/Impl", "../Other"] do
+    rejects s!"a non-directory edit policy {path}" (checkGit {mainPR with policy := .directory path})
+  let custom ← gitRequest (["spec", "--git", "--editable-dir", "Spec"] ++ flags)
+  rejects "a spec PR changing the configured implementation directory" (checkGit custom)
 
-  -- The request still points to the approved spec when main has moved on.
-  put "App/Spec.lean" "next\n"
+  -- A later spec must not change the trusted caller's selected release input.
+  put "Spec/Spec.lean" "next\n"
   let next ← commit "later specification"
   discard <| git #["update-ref", "refs/remotes/origin/main", next]
-  rejects "a different checkout" (check mainPR)
+  rejects "a different checkout" (checkGit mainPR)
   discard <| git #["checkout", "-qb", "implementation", base]
-  put "App/Spec.lean" "approved\n"
+  put "Spec/Spec.lean" "approved\n"
   for path in editable do put path "updated\n"
+  put "LLMGenerated/Proof/Extra.lean" "extra\n"
   let head ← commit "implement approved specification"
-  let releasePR ← githubTarget "pull_request" "x/y" next (pr "release" base head)
-  ensure (releasePR == ⟨.release, base, head⟩) "release PR did not select its head"
-  rejects "implementation changes on main" (check ⟨.spec, base, head⟩)
-  rejects "a release without an approved request" (check releasePR)
-  let input ← gitRequest .release ["--base", base, "--spec", spec, "--candidate", head, "--editable-dir", "App"]
-  ensure (input.target == releasePR && input.editableDirectory == some "App") "Git flag mismatch"
-  checkDirectory root releasePR input.spec "App"
-  rejects "a short specification SHA" (checkDirectory root releasePR (some "HEAD") "App")
-  rejects "a release changing protected sources" (checkDirectory root releasePR input.spec "LLMGenerated")
-  let request := "refs/tags/pdd/request/" ++ base
-  discard <| git #["update-ref", request, head]
-  rejects "a request outside main" (check releasePR)
-  discard <| git #["-c", "tag.gpgSign=false", "tag", "-a", "-m", "annotated", "annotation", spec]
-  discard <| git #["update-ref", request, "refs/tags/annotation"]
-  rejects "an annotated tag" (check releasePR)
-  discard <| git #["update-ref", request, spec]
-  check releasePR
-  rejects "a base outside the candidate history" (check ⟨.spec, next, head⟩)
-
-  let push := Json.mkObj [("ref", "refs/heads/release"), ("before", .str base), ("after", .str head)]
-  let pushed ← githubTarget "push" "x/y" head push
-  ensure (pushed == releasePR) "push did not select the previous and current release tips"
-  rejects "a mismatched push" (githubTarget "push" "x/y" next push)
-  put "App/Service.lean" "unapproved\n"
-  rejects "an untracked source" (check pushed)
+  let releasePR ← gitRequest ["release", "--git", "--app", root.toString, "--base", base,
+    "--spec", spec, "--candidate", head]
+  checkGit releasePR
+  rejects "implementation changes on main" (checkGit {releasePR with scope := .spec})
+  rejects "a symbolic specification" (checkGit {releasePR with scope := .release "HEAD"})
+  rejects "a base outside candidate history" (checkGit {releasePR with base := next})
+  rejects "a different approved specification" (checkGit {releasePR with scope := .release next})
+  rejects "a source created by the verifier"
+    (checkGit releasePR (put "Entrypoint/Http.lean" "unapproved\n"))
+  rejects "an untracked source" (checkGit releasePR)
   let changed ← commit "change the trusted entry point"
-  rejects "a change outside the approved edit list" (check ⟨.release, base, changed⟩)
+  rejects "a change outside the approved directory" (checkGit {releasePR with candidate := changed})
+  discard <| git #["checkout", "-qb", "non-lean", head]
+  put "LLMGenerated/Proof/other.json" "{}\n"
+  let extra ← commit "change a non-Lean file"
+  rejects "a non-Lean edit" (checkGit {releasePR with candidate := extra})
+  discard <| git #["checkout", "-qb", "registered", head]
+  put "release.config.json" "{}\n"
+  let registered ← commit "register history"
+  rejects "skipped release history" (checkGit {mainPR with candidate := registered, base := head})
 
 def main : IO Unit := do
   PddCore.ReleasePreparation.withWorkspace (← IO.FS.realPath ".") suite
-  IO.println "verified CI event selection and approved Git trees"
+  IO.println "verified explicit CI requests and approved Git trees"

@@ -3,6 +3,17 @@ import PddHttpProfile.Include
 def config : PddHttp.Config where
   openapi_spec := "templates/http/api/openapi.yaml"
 
+-- The syntax is available to the shared parser, but only reviewed code
+-- can choose an OpenAPI document or a renderer.
+run_cmd do
+  let ordinary ← `(PddHttp.include_openapi_spec config PddHttp.spec_recommended)
+  let staged ← `(PddHttp.include_openapi_spec config using profile [EndpointId])
+  for command in [ordinary.raw, staged.raw] do
+    for role in [PddCore.ArtifactRole.llmImplementation, .llmProof, .reviewedSpec] do
+      let violations := PddCore.forbiddenSyntaxIn (PddCore.forbiddenSyntaxForRole role) #[command]
+      unless violations.isEmpty == (role == .reviewedSpec) do
+        throwError "unexpected OpenAPI command ownership"
+
 /-- error: duplicate generator PddHttp.SpecGenerator.routing -/
 #guard_msgs in
 PddHttp.include_openapi_spec config [PddHttp.spec_routing, PddHttp.spec_routing]

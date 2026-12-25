@@ -39,7 +39,7 @@ paths:
 "
   handle.flush
   let config := OpenApiApplicationConfig.statusOnly "Demo.Web" "Spec.Types" path
-  let files ← config.adapterConfig.generatedFiles
+  let files ← config.renderFiles (← config.readDocument)
   for (leaf, fragment) in [("Input", "import Spec.Types"),
       ("Contracts", "out = Std.Http.Status.noContent"),
       ("EndpointSpec", "Demo.Ready before out"),
@@ -86,32 +86,10 @@ def testApplicationConfig : IO Unit := do
       runtimeFailureMessageExpr := "failureMessage"
       endpointIdType := "Application.OperationId"
       effectType := "Application.Effect" }
-  let binding : PddCore.CertificateBindingRenderConfig :=
-    { path := layout.filePath "TransportBinding"
-      moduleName := layout.moduleName "TransportBinding"
-      imports := ["Example.Proofs.Transport"]
-      namespaceName := "Example.Trusted"
-      theoremName := "transport_refines_application"
-      statement := "Example.Contract"
-      certificateValue := "Example.Proofs.transport" }
   let config : OpenApiApplicationConfig :=
-    { layout
-      sourcePath := "api/openapi.yaml"
-      propertyObligations := properties
-      server
-      certificateBindings := [binding]
-      contractImports := ["Example.Generated.Contract"] }
-  let adapter := config.adapterConfig
-  unless adapter.server.security?.isNone do
+    { layout, sourcePath := "api/openapi.yaml", propertyObligations := properties, server }
+  unless config.server.security?.isNone do
     fail "application HTTP config introduced an authentication requirement"
-  unless adapter.contractImports = ["Example.Generated.Contract"] do
-    fail "application HTTP config did not preserve explicit contract imports"
-  unless adapter.verifiedBindings.map
-      PddCore.CertificateBindingRenderConfig.verifiedDeclaration =
-        [binding.verifiedDeclaration] do
-    fail "application HTTP config did not register its certificate binding"
-  expectContains binding.file.snd "Example.Proofs.transport"
-    "application HTTP binding"
   IO.FS.withTempFile fun handle path => do
     handle.putStr "
 openapi: 3.1.0
@@ -124,32 +102,50 @@ paths:
         '400': {description: failed to read request}
 "
     handle.flush
-    let legacy := { config with sourcePath := path }.adapterConfig
-    unless legacy.wireOutput?.isNone do fail "legacy adapter requires wire module metadata"
-    let legacyFiles ← legacy.generatedFiles
-    unless legacyFiles.map Prod.fst == [legacy.propertyObligationsPath, legacy.serverPath] do
-      fail "legacy HTTP configuration must generate exactly the property and server modules"
+    let profile := { config with sourcePath := path }
+    let doc ← profile.readDocument
+    let propertyPath := layout.filePath "OpenApiPropertyObligations"
+    let serverPath := layout.filePath "HttpServer"
+    let files ← profile.renderFiles doc
+    unless files.map Prod.fst == [propertyPath, serverPath] do
+      fail "an inline HTTP codec must require only the property and server modules"
+    let extra := layout.filePath "Domain"
+    let extended := { profile with
+      additionalGeneratedFiles := fun _ => .ok [(extra, "namespace Example\nend Example\n")] }
+    unless (← extended.renderFiles doc).map Prod.fst == [propertyPath, serverPath, extra] do
+      fail "an application profile must retain its additional declarations"
+    let duplicate := { profile with
+      additionalGeneratedFiles := fun _ => .ok [(serverPath, "")] }
+    let rejected ← try
+      discard <| duplicate.renderFiles doc
+      pure false
+    catch e => pure (e.toString.contains "duplicate generated module")
+    unless rejected do fail "an application must not replace the HTTP codec with its own declarations"
     let wireProperties : WirePropertyConfig := {
       codecNamespace := server.namespaceName, invocationType := server.applicationRequestType
       payloadType := fun _ => "Payload", nullaryOperations := ["health"]
       executionBinders := [{ name := "result", typeExpr := "Application.Result" }]
       executionLocals := [], executionInput := "InputInvariant decodedReq", step := "Exec decodedReq result"
       refinementType := "Refines", refinementApplication := "refines", contextProofs := [] }
-    let split := { config with sourcePath := path
-                               propertyObligations := { properties with wire? := some wireProperties } }.adapterConfig
-    let splitFiles ← split.generatedFiles
+    let split := { profile with propertyObligations := { properties with wire? := some wireProperties } }
+    let splitFiles ← split.renderFiles doc
     let wirePath := layout.filePath "HttpWire"
-    unless splitFiles.map Prod.fst == [wirePath, split.propertyObligationsPath, split.serverPath] do
+    unless splitFiles.map Prod.fst == [wirePath, propertyPath, serverPath] do
       fail "wire HTTP configuration must also emit its shared codec"
     for (file, source) in splitFiles do
-      if file == split.propertyObligationsPath || file == split.serverPath then
+      if file == wirePath then
+        expectContains source "theorem routedDecode" "wire request evidence"
+        expectContains source "theorem encodeHttpResponse_parts" "wire response evidence"
+        expectNotContains source "private theorem" "wire declarations must support inclusion"
+      if file == propertyPath || file == serverPath then
         expectContains source ("import " ++ layout.moduleName "HttpWire") "shared wire codec"
-      if file == split.propertyObligationsPath then
+      if file == propertyPath then
+        expectNotContains source "set_option" "wire properties cannot change the importing module's options"
         expectContains source "(InputInvariant decodedReq) →\n  Exec decodedReq result →\n  ∃ reply,"
           "a successful step must produce a wire response"
         expectContains source "responseEncodable := cert.responseEncodable"
           "the wire certificate must carry the proof of totality"
-      if file == split.serverPath then
+      if file == serverPath then
         expectContains source "theorem rejectionOwned" "raw request rejection uses the real boundary"
 
 def headers (values : List (String × String)) : Std.Http.Headers :=

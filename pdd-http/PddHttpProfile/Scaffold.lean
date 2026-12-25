@@ -63,7 +63,7 @@ private def create (pkg dest : FilePath) : IO Unit := do
     IO.FS.createDirAll (path.parent.getD dest)
     IO.FS.withFile path .writeNew fun handle => handle.write data
   IO.println s!"Created HTTP application in {dest}"
-  IO.println "In the new directory, run lake update, lake run pdd.generate, then lake run pdd.check."
+  IO.println "In the new directory, run lake update, lake run pdd.check, then lake test."
 
 def run (pkg : FilePath) : List String → IO UInt32
   | ["--help"] | ["-h"] => IO.println usage *> pure 0

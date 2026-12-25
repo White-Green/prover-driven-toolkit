@@ -128,25 +128,36 @@ private def parseSource (text path : String) (rename : String → String)
     | throw <| IO.userError s!"unsupported module header in {path}"
   -- Positions refer to Lean's input buffer, with CRLF normalized by the frontend.
   let bytes := input.inputString.toUTF8
-  let mut imported := []
-  let mut header := ""
-  let mut pos := 0
+  let mut declarations := #[]
   for imp in imports do
     let `(Parser.Module.import| $[public]? $[meta]? import $[all]? $mod) := imp
       | throw <| IO.userError s!"unsupported import in {path}"
+    declarations := declarations.push ((imp : Syntax), mod)
+  let names := declarations.toList.map (fun item => item.2.getId.toString)
+  let stop := stx.raw.getTailPos?.getD 0
+  let (body, generatorImports) ← if names.contains Expansion.generator then
+      Expansion.capture root path bytes stop.byteIdx
+    else pure (String.fromUTF8! (bytes.extract stop.byteIdx bytes.size), [])
+  for name in generatorImports do
+    ensure (names.contains name) s!"missing direct OpenAPI generator import {name} in {path}"
+  let omitImports := if generatorImports.isEmpty then [] else Expansion.generator :: generatorImports
+  let mut header := ""
+  let mut pos := 0
+  for (imp, mod) in declarations do
     let name := mod.getId.toString
-    imported := name :: imported
+    if omitImports.contains name then
+      -- Remove the whole import, including modifiers, and exclude it from
+      -- the edition traversal. Preserve adjacent comments and whitespace.
+      header := header ++ slice bytes pos imp.getPos?.get!
+      pos := imp.getTailPos?.get!
+      continue
     let start := mod.raw.getPos?.get!
-    let stop := mod.raw.getTailPos?.get!
+    let tail := mod.raw.getTailPos?.get!
     let replacement := if name == Expansion.generator then Expansion.runtime else rename name
     header := header ++ slice bytes pos start ++
-      (if replacement == name then slice bytes start stop else replacement)
-    pos := stop
-  let stop := stx.raw.getTailPos?.getD 0
-  let body ← if imported.contains Expansion.generator then
-      Expansion.capture root path bytes stop.byteIdx
-    else pure (String.fromUTF8! (bytes.extract stop.byteIdx bytes.size))
-  return ⟨imported.reverse, header ++ slice bytes pos stop, body⟩
+      (if replacement == name then slice bytes start tail else replacement)
+    pos := tail
+  return ⟨names.filter (!omitImports.contains ·), header ++ slice bytes pos stop, body⟩
 
 private def editionNamespace (ec : EditionConfig) (edition moduleName : String) :=
   if ec.executables.any (·.module == moduleName) then versioned edition moduleName else edition

@@ -2342,7 +2342,7 @@ private def Document.wirePropertyCertificateLean
       "  cases domainResponse <;> cases project <;> rfl\n\n"
   "namespace Http\n\n" ++
     "-- Each property can use any field of the generated operation context.\n" ++
-    "set_option linter.unusedVariables false\n\n" ++ String.join bindingProofs ++ String.join declarations ++
+    String.join bindingProofs ++ String.join declarations ++
     renderOpenApiPropertyTheoremStructure config.theoremStructureName config.holdDefinitionName properties
       (boundaryFields obligations) ++ "\n" ++
     String.join proofs ++
@@ -2398,11 +2398,7 @@ def openApiPropertyObligationsLean
       "    (invocation : " ++ w.invocationType ++ ") : Prop :=\n" ++
       "  (" ++ w.codecNamespace ++ ".httpRequestFromStd httpReq).map (fun (op, req) => (op, req.body)) =\n" ++
       "    .ok (some endpoint, some invocation)\n\n")).getD "" ++
-    String.join (properties.map fun property =>
-      -- Every contract of an operation has access to the decoded parameters,
-      -- including variants such as a 401 that only mention authentication.
-      (if config.wire?.isSome then "set_option linter.unusedVariables false in\n" else "") ++
-        openApiPropertyDefinition property) ++ "\n" ++
+    String.join (properties.map openApiPropertyDefinition) ++ "\n" ++
     document.failureResponsePolicyLean config ++
     String.join (obligations.map fun (name, statement) =>
       "def " ++ name ++ "Obligation : Prop :=\n  " ++ statement ++ "\n\n") ++
@@ -2472,7 +2468,7 @@ private def responseObservationLean (config : OpenApiHttpServerRenderConfig) (do
   let resultType := "PddCore.ApplicationResult " ++ config.domainResponseType ++ " " ++ config.releaseType
   let binders := "{result : " ++ resultType ++ "} {raw : Std.Http.Response ByteArray}"
   let parts := String.intercalate "\n" [
-    "private theorem encodeHttpResponse_parts {op : Operation} " ++ binders,
+    "theorem encodeHttpResponse_parts {op : Operation} " ++ binders,
     "    (h : encodeHttpResponse op result = .ok raw) :",
     "    ∃ envelope plan, envelope.response = " ++ encoded ++ " ∧",
     "      toResponsePlan op envelope = .ok plan ∧ plan.toHttpResponse = .ok raw := by",
@@ -2555,7 +2551,7 @@ private def responseObservationLean (config : OpenApiHttpServerRenderConfig) (do
 
 private def Document.requestObservationLean (document : Document) (config : OpenApiHttpServerRenderConfig) : String :=
   let introProof := String.intercalate "\n" [
-    "private theorem routedDecode {raw : Std.Http.Request String} {endpoint : " ++ config.endpointIdType ++ "}",
+    "theorem routedDecode {raw : Std.Http.Request String} {endpoint : " ++ config.endpointIdType ++ "}",
     "    {invocation : " ++ config.applicationRequestType ++ "}",
     "    (h : (httpRequestFromStd raw).map (fun (op, req) => (op, req.body)) = .ok (some endpoint, some invocation)) :",
     "    ∃ decoded, decodeOperation (some endpoint) raw = .ok decoded ∧ decoded.body = some invocation := by",

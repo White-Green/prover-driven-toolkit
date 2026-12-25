@@ -36,6 +36,9 @@ script tests do
     let command ← scaffoldCommand [app.toString]
     let created ← IO.Process.output command
     unless created.exitCode == 0 do error created.stderr
+    for path in ["Config/PddConfig.lean", "Spec/Spec.lean", "LLMGenerated/Impl.lean",
+        "LLMGenerated/Proof.lean", "Entrypoint/Http.lean", "PddTool.lean", "api/openapi.yaml"] do
+      unless ← (app / path).pathExists do error s!"init omitted {path}"
     let input := app / "api" / "openapi.yaml"
     IO.FS.writeFile input "local edits"
     let repeated ← IO.Process.output command

@@ -77,12 +77,13 @@ private def emit (filename source : String) : CommandElabM String := do
 
 /-- Only edition preparation requests a snapshot. Ordinary builds write nothing.
     Replay imports IncludedRuntime and never opens a live application YAML file. -/
-private def recordExpansion (stx : Syntax) (source : String) : CommandElabM Unit := do
+private def recordExpansion (stx : Syntax) (source : String)
+    (generatorImports : List String := []) : CommandElabM Unit := do
   let some output ← IO.getEnv "PDD_EXPANSIONS" | return
   let some start := stx.getPos? | throwError "missing include position"
   let some stop := stx.getTailPos? | throwError "missing include end"
   let record := Json.mkObj [("start", toJson start.byteIdx), ("stop", toJson stop.byteIdx),
-    ("source", toJson source)]
+    ("source", toJson source), ("generatorImports", toJson generatorImports)]
   IO.FS.withFile output .append fun h => h.putStrLn record.compress
 
 private def obligations (selected : List String) (fields : String) (stateful typed secured : Bool) : String :=
@@ -270,6 +271,51 @@ theorem decodedCredential (raw : Std.Http.Request String) (op req)
 end PddHttp.Generated
 "
 
+private def document (cfg : Syntax) (config : OpenApiApplicationConfig) (checkImports : Bool) :
+    CommandElabM OpenApi.Model.Document := do
+  unless ← PddCore.validateProjectPath config.sourcePath do throwErrorAt cfg "invalid OpenAPI path"
+  let doc ← config.readDocument
+  if checkImports then
+    let modules := (← getEnv).header.moduleNames
+    for dep in (doc.defaultImports ++ doc.operations.flatMap (·.imports)).eraseDups do
+      unless modules.contains dep.toName do
+        throwErrorAt cfg "Add `import {dep}` to the specification module before including this API"
+  for operation in doc.operations do
+    if operation.specStatement.isNone then
+      throwError "{operation.operationId}: missing x-pdd.leanStatement"
+  return doc
+
+private def emitPart (config : OpenApiApplicationConfig) (files : List PddCore.GeneratedFile)
+    (leaf : String) : CommandElabM String := do
+  let some (_, source) := files.find? (·.1 == config.layout.filePath leaf)
+    | throwError "missing generated {leaf}"
+  withScope (fun s => {s with opts := s.opts.setBool `linter.unusedVariables false}) do
+    return (← emit (config.sourcePath.toString ++ "/" ++ leaf) source) ++ "\n"
+
+/-- Load only an imported, named, type-checked renderer. Renderers are pure
+    configuration (including application-specific projections), never an IO
+    action. The reviewed HTTP setting always selects the actual input file.
+    Apply the same syntax checks and edition capture as for the default profile. -/
+@[command_elab PddHttp.includeOpenApiStage]
+unsafe def elabStage : CommandElab := fun stx => do
+  let `(PddHttp.include_openapi_spec $cfg:ident using $profile:ident [$leaves:ident,*]) := stx
+    | throwUnsupportedSyntax
+  let (path, _) ← setting cfg
+  let name ← resolveGlobalConstNoOverload profile
+  let some owner ← findModuleOf? name | throwErrorAt profile "import the reviewed profile module"
+  let some settings ← findModuleOf? (← resolveGlobalConstNoOverload cfg)
+    | throwErrorAt cfg "import the reviewed HTTP configuration module"
+  let renderer ← Lean.evalConstCheck OpenApiApplicationConfig ``OpenApiApplicationConfig name
+  let config := { renderer with sourcePath := path }
+  -- The domain types can be prerequisites of the YAML's Lean imports.
+  -- Require the imports where the property statements are actually elaborated.
+  let doc ← document cfg config (leaves.getElems.any (·.getId == `OpenApiPropertyObligations))
+  let files ← config.renderFiles doc
+  let mut expansion := ""
+  for leaf in leaves.getElems do
+    expansion := expansion ++ (← emitPart config files leaf.getId.toString)
+  recordExpansion stx expansion [settings.toString, owner.toString]
+
 @[command_elab PddHttp.includeOpenApiSpec]
 def elabInclude : CommandElab := fun stx => do
   let (path, stateConfig) ← setting stx[1]
@@ -278,7 +324,6 @@ def elabInclude : CommandElab := fun stx => do
   -- of the optional list of HTTP checks.
   let invName := (``SpecGenerator.invariant).toString
   let selected := if stateConfig.isSome && !selected.contains invName then invName :: selected else selected
-  unless ← PddCore.validateProjectPath path do throwErrorAt stx[1] "invalid OpenAPI path"
   let mut fields := ""
   if !stx[3].getArgs.isEmpty then
     for field in stx[3][1].getArgs do
@@ -291,15 +336,8 @@ def elabInclude : CommandElab := fun stx => do
       { config with domainGeneration? := config.domainGeneration?.map fun d =>
           { d with endpointSpecName := "OperationSpec" } }
     else config
-  let adapter := config.adapterConfig
-  let doc ← adapter.readDocument
-  let modules := (← getEnv).header.moduleNames
-  for dep in (doc.defaultImports ++ doc.operations.flatMap (·.imports)).eraseDups do
-    unless modules.contains dep.toName do
-      throwErrorAt stx[1] "Add `import {dep}` to the specification module before including this API"
+  let doc ← document stx[1] config true
   for operation in doc.operations do
-    if operation.specStatement.isNone then
-      throwError "{operation.operationId}: missing x-pdd.leanStatement"
     if operation.responses.any (fun r => r.headers.any (·.credential.isSome)) then
       throwError "{operation.operationId}: provide a release adapter to issue or clear credentials"
     for r in operation.responses do
@@ -310,7 +348,7 @@ def elabInclude : CommandElab := fun stx => do
   let config ← match config.withCredentials doc stateConfig.isSome with
     | .ok value => pure value
     | .error message => throwErrorAt stx[1] "{message}"
-  let files ← config.adapterConfig.renderFiles doc
+  let files ← config.renderFiles doc
   let mut expansion := ""
   if let some source := stateConfig then
     expansion ← emit (path ++ "/State") source
@@ -318,9 +356,7 @@ def elabInclude : CommandElab := fun stx => do
       ["EndpointId", "Input", "OpenApiPropertyObligations", "Contracts", "EndpointSpec", "HttpServer"]
     else ["EndpointId", "Input", "Contracts", "EndpointSpec", "OpenApiPropertyObligations", "HttpServer"]
   for leaf in order do
-    let some (_, source) := files.find? (·.1 == config.layout.filePath leaf)
-      | throwError "missing generated {leaf}"
-    expansion := expansion ++ (← emit (path ++ "/" ++ leaf) source) ++ "\n"
+    expansion := expansion ++ (← emitPart config files leaf)
     if stateConfig.isSome && leaf == "EndpointSpec" then
       expansion := expansion ++ (← emit (path ++ "/StateContract")
         "namespace PddHttp.Generated

@@ -34,12 +34,8 @@ lean_exe PddHistoryTool where
   root := `PddCore.HistoryMain
   supportInterpreter := System.Platform.isWindows
 
-lean_exe PddCi where
-  root := `PddCore.CiMain
-  supportInterpreter := System.Platform.isWindows
-
 lean_exe pdd.ci where
-  root := `PddCore.CiAlias
+  root := `PddCore.CiMain
   supportInterpreter := System.Platform.isWindows
 
 lean_exe PddCiTest where

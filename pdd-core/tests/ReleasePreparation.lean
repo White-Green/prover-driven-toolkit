@@ -507,13 +507,13 @@ def main (args : List String) : IO UInt32 := do
   write "state/A/State.lean" ("namespace state.A\nabbrev UserId := Nat\nabbrev SurfaceState := Nat\n" ++
     "abbrev DurableSurfaceState := Nat\ndef durableSurfaceState (s : SurfaceState) := s\nend state.A\n")
   discard <| PddCore.Archive.run "lake" #["--offline", "update"] repo
-  check ["seal", "--node", "A"]
-  -- Simulate a committed node issued by an older compatible compiler. The
-  -- selected toolchain must recompile the sources without rewriting its pin.
+  -- An old release has only the sealed sources. Checking it must neither
+  -- require an editable copy nor rewrite the earlier compiler's pin.
   let previous := { (← capture repo "A" none) with toolchain := "leanprover/lean4:v4.30.0" }
   let manifest := jsonBytes (toJson previous)
   Commit.put repo (manifestPath "A") manifest
   Commit.put repo "state/head.json" (jsonBytes (toJson previous.head))
+  write "App/Now.lean" (aliasSource (← PddCore.StateHistory.readConfig repo) previous)
   let first ← readHead repo
   let oldAlias ← IO.FS.readBinFile (repo / "App/Now.lean")
   let git := Commit.git repo
@@ -524,34 +524,44 @@ def main (args : List String) : IO UInt32 := do
   check ["check", "--base", "HEAD"]
   ensure ((← readHead repo) == first && (← IO.FS.readBinFile (repo / manifestPath "A")) == manifest)
     "toolchain revalidation changed an existing state head or node"
+  Commit.put repo "state/draft.json" (jsonBytes <| Json.mkObj
+    [("node", toJson "B"), ("parent", toJson first)])
+  reject ["next"] "legacy draft"
+  reject ["seal"] "new state nodes"
+  IO.FS.removeFile (repo / "state/draft.json")
   check ["next", "--node", "B"]
-  let draft ← IO.FS.readFile (repo / "state/B/State.lean")
+  let draft ← IO.FS.readFile (repo / "state/State.lean")
   let inherited := "abbrev UserId := @state.A.UserId\n"
   ensure (draft.contains inherited) "did not inherit the public names in the draft"
-  -- Simulate an interrupted old writer and a retry of the new writer.
-  IO.FS.removeFile (repo / "state/draft.json")
-  check ["next"]
+  -- Simulate an interrupted draft and a retry.
   reject ["next", "--node", "C"] "resume existing"
-  write "state/B/State.lean" (draft ++ "-- retained user edits\n")
-  IO.FS.removeFile (repo / "state/B/FromParent.lean")
+  write "state/State.lean" (draft ++ "-- retained user edits\n")
+  IO.FS.removeFile (repo / "state/FromParent.lean")
   check ["next"]
-  ensure ((← IO.FS.readFile (repo / "state/B/State.lean")).contains "retained user edits" &&
-    (← IO.FS.readFile (repo / "state/B/FromParent.lean")).contains "exact ?_")
+  ensure ((← IO.FS.readFile (repo / "state/State.lean")).contains "retained user edits" &&
+    (← IO.FS.readFile (repo / "state/FromParent.lean")).contains "exact ?_")
     "resuming a draft lost edits or filled in the migration"
-  write "state/B/FromParent.lean" ("import state.B.State\n" ++
-    "def state.B.migrate (s : state.A.SurfaceState) (t : state.B.SurfaceState) := s = t\n")
-  write "state/B/State.lean" (draft.replace inherited "")
+  write "state/FromParent.lean" ("import state.State\r\nimport state.A.State\r\n" ++
+    "def migrate (s : state.A.SurfaceState) (t : SurfaceState) := s = t\r\n")
+  write "state/State.lean" (draft.replace inherited "")
   reject ["seal"] "UserId"
   ensure ((← readHead repo) == first && (← IO.FS.readBinFile (repo / "App/Now.lean")) == oldAlias &&
-    (← (repo / "state/draft.json").pathExists) && !(← (repo / "state/B/node.json").pathExists))
+    (← (repo / "state/draft.json").pathExists) && !(← (repo / "state/archive/B/node.json").pathExists))
     "a failed state seal published the alias, changed the chain, or discarded the draft"
   let saved ← loadJson (repo / "state/draft.json")
   ensure ((← field saved "aliases") == toJson ["UserId"])
     "resuming the draft lost the alias comparison baseline"
   let config ← IO.FS.readFile (repo / "state/config.json")
   write "state/config.json" (config.replace "UserId" "AccountId")
-  write "state/B/State.lean" (draft.replace "abbrev UserId" "abbrev AccountId")
+  write "state/State.lean" (draft.replace "abbrev UserId" "abbrev AccountId")
   check ["seal"]
+  let chain ← readChain repo
+  ensure (chain.map (·.node) == ["A", "state.archive.B"] && chain.head!.head == first &&
+    (← IO.FS.readBinFile (repo / manifestPath "A")) == manifest)
+    "adoption rewrote the earlier state node or changed its identity"
+  let migration ← IO.FS.readFile (repo / "state/archive/B/FromParent.lean")
+  ensure (migration.contains "import state.archive.B.State\nimport state.A.State\n" && !migration.contains '\r')
+    "wrong parent or non-canonical archive bytes after adoption"
   let gate := ["check", "--base", "HEAD"]
   check gate
   write "api.txt" "42\n"

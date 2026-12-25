@@ -20,7 +20,7 @@ HTTP 雛形に、アプリ固有の実行モデル、状態の観測方法、移
 
 - アプリと `pdd` を隣に置き、`require pdd_toolkit from "../pdd"` を使います。Lake の依存変更時は `lake update` を実行し、`lake-manifest.json` をコミットします。準備時はオフラインで作業するため、両版の依存コミットとビルドに必要なツールを先に用意します。
 - `State/` または `state/` の初版を [確定](history.md) します。アーカイブ内の改行変換を防ぐため、[TODO の .gitattributes](https://github.com/White-Green/pdd-todo-sample/blob/main/.gitattributes) の `releases/*/** -text` と `ReleaseHistory/** text eol=lf` を参考にします。
-- `AppHttp` の例では、`ReleaseHistory/Current/AppHttp.lean` を作り、`import App.Generated.HttpMain` と末尾改行だけを置きます。`lakefile.lean` に次のライブラリを追加し、既存の `AppHttp` 定義を置き換えます。更新時は CLI が参照先を版付きモジュールへ切り替えます。
+- `AppHttp` の例では、`ReleaseHistory/Current/AppHttp.lean` を作り、`import Entrypoint.Http` と末尾改行だけを置きます。`lakefile.lean` では `lean_lib App` の `globs` に `` .submodules `Entrypoint `` を含め、次のライブラリを追加して既存の `AppHttp` 定義を置き換えます。更新時は CLI が参照先を版付きモジュールへ切り替えます。
 
 ```lean
 lean_lib ReleaseHistory where
@@ -37,7 +37,7 @@ lean_exe AppHttp where
 
 | 項目 | 登録するもの |
 |---|---|
-| `specInputs` | 採用する仕様のパス。例は `["api", "State", "Spec"]`。状態ディレクトリは実際の名前で指定する。従来の形式では `state` |
+| `specInputs` | 採用する仕様のパス。例は `["api", "Config", "Spec", "State", "Entrypoint"]`。状態ディレクトリは実際の名前で指定する。従来の形式では `state` |
 | `projectTool`・`relationModule` | 生成器を呼ぶ実行対象（通常 `PddProjectTool`）と移行関係の合成先（例 `ReleaseHistory.Relation`） |
 | `dependencies` | 隣接リポジトリの `path` と完全な `commit`、または開発用の `sha256`。同じ依存に両方は指定できない |
 | `parents`・`history` | 旧版の保存が初めてなら `parents: []`。`history.roots` に保存すべき宣言を登録する。別ファイルで管理するときは `history` の代わりに `historyRegistration` でパスを指定する |
@@ -50,23 +50,22 @@ lean_exe AppHttp where
 
 `State/State.lean` を使う場合、`edition.localRoots` には現行版の別名を持つ `State.Current` を含めます。`State.archive` の型は版名をすでに持つため、`State` 全体をリリースごとに複製する指定はできません。
 
-`PddHttp.include_openapi_spec` を使う場合、コマンドを置くモジュールは `PddHttpProfile.Include` を直接 import し、`edition.localRoots` に含めます。`specInputs` にそのソースと YAML、設定を登録してください。`prepare` は各コミットの入力からコマンドを展開し、版付きモジュールに生成した Lean の定義と `PddHttpProfile.IncludedRuntime` の import を保存します。過去の版の検査で現行 YAML を読む必要がなくなります。
+HTTP 雛形では、`PddHttp.include_openapi_spec` を書いた `Spec/Spec.lean` で `PddHttpProfile.Include` を直接 import します。`edition.localRoots` には `Config`、`Spec`、`LLMGenerated`、`Entrypoint` も含めます。`specInputs` にそのソースと YAML、設定を登録してください。`prepare` は各コミットの入力からコマンドを展開し、版付きモジュールに生成した Lean の定義と `PddHttpProfile.IncludedRuntime` の import を保存します。過去の版の検査で現行 YAML を読む必要がなくなります。
 
 `dependencies` には `git -C ../pdd rev-parse HEAD` で得た完全な ID を使います。TODO サンプルのように作業ツリーを使う場合は `lake exe pdd_core/PddHistoryTool release pin-dependency ../pdd` でハッシュを計算します。Git が無視していないファイルは文書も含めて対象です。CI で値を取り直して上書きすると、承認した依存との不一致を見落とします。
 
 ## 2. 初版を確定する
 
-**新規アプリ**には、まだ保存する旧実装がありません。`release.lock` がない段階で `Project.surfaceHistory := true` を設定すると、全体検査は `release check-local` を実行してロックを読もうとします。初版の状態は明示的に検査し、ロックを使う検査は初回の準備後に行える構成にします。
+**新規アプリ**には、まだ保存する旧実装がありません。`Config/PddConfig.lean` の `history` は `.state` にします。`.releases` は `release.lock` を使って `release check-local` を実行するため、初回の `prepare` でロックを作る版から指定します。`PddHttp.project` を使う場合は `rollover.service` とストレージの契約を登録してください。
 
 ```powershell
-lake run pdd.generate
-lake exe pdd_core/PddHistoryTool spec check
+lake run pdd.spec check
 lake run pdd.check
 lake build
 lake test
 ```
 
-初版の実装、仕様、証明、状態履歴、生成物、設定と実行入口をレビューしてコミットします。初版を配布する場合は、そのコミットを `release` の起点として記録します。最初の更新から `prepare` と `release check` を使います。`Project.surfaceHistory` を使わない場合も、CI では [`PddCi --history`](ci.md#履歴を使うアプリ) で履歴を検査します。
+初版の実装、仕様、証明、状態履歴、生成物、設定と実行入口をレビューしてコミットします。初版を配布する場合は、そのコミットを `release` の起点として記録します。最初の更新から `prepare` と `release check` を使います。CI では [`lake exe pdd.ci spec --git` と `lake exe pdd.ci release --git`](ci.md#履歴を使うアプリ) に `--history` を付け、履歴を検査します。
 
 **既存アーカイブを引き継ぐ場合**は、初期状態版に `origin.json` を含めて確定し、保存済みの `releases/<版>/release.json` と参照モジュールのハッシュを照合します。`lake exe pdd_core/PddHistoryTool release adopt` で初期の移行関係と `release.lock` を作り、`release check-adoption` で再検査します。TODO にはこの [初期登録](https://github.com/White-Green/pdd-todo-sample/blob/main/release.lock) がすでに入っています。
 
@@ -87,7 +86,7 @@ if ($LASTEXITCODE -ne 0) { throw '実装用ブランチの作成に失敗しま�
 lake exe pdd_core/PddHistoryTool release prepare --base $B --spec $S
 ```
 
-手動で試す場合は `$B` と `$S` に更新元と承認済み仕様の完全なコミット ID を直接指定できます。`prepare` はこの2つを入力にします。GitHub 用の `PddCi` はタグも照合します。
+手動で試す場合は `$B` と `$S` に更新元と承認済み仕様の完全なコミット ID を直接指定できます。`prepare` はこの2つを入力にします。[GitHub Actions の例](examples/pdd-verify.yml) では、workflow が依頼タグを確認してから `--spec` に承認済み仕様の ID を渡します。
 
 **取り込むのは登録した入力です。** `specInputs` のほか、`lean-toolchain`、`lake-manifest.json`、`release.config.json` の `dependencies` の変更を扱います。`specInputs` にない `lakefile.lean` や検査用ツール、その他の設定の変更は自動では反映されません。必要な変更を先に更新元にも反映し、レビューしておきます。
 
@@ -108,7 +107,7 @@ lake exe pdd_core/PddHistoryTool release prepare --base $B --spec $S
 
 `S_A → S_B → S_C` なら生成される関係は `∃ b, migrateAB a b ∧ migrateBC b c` と同じ意味です。中間版を稼働させる必要はありません。状態版が同じなら関係は等値です。
 
-証明する内容は、旧状態を観測できる更新元で登録した移行処理を実行したとき、更新後の世界から新状態を観測でき、かつ旧状態と新状態がこの関係を満たすことです。[生成する定理の型](../pdd-core/PddCore/ReleasePreparation/Plan.lean) と [TODO の証明](https://github.com/White-Green/pdd-todo-sample/blob/main/PddTodo/Proofs/Deployment.lean) が対応します。
+証明する内容は、旧状態を観測できる更新元で登録した移行処理を実行したとき、更新後の世界から新状態を観測でき、かつ旧状態と新状態がこの関係を満たすことです。[生成する定理の型](../pdd-core/PddCore/ReleasePreparation/Plan.lean) と [TODO の証明](https://github.com/White-Green/pdd-todo-sample/blob/main/PddTodo/LLMGenerated/Proof/Deployment.lean) が対応します。
 
 ```powershell
 $edition = (Get-Content -Raw release.lock | ConvertFrom-Json).edition.Replace('.', '/')

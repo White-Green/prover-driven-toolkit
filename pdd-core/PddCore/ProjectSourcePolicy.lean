@@ -195,7 +195,10 @@ def forbiddenSyntaxForRole (role : ArtifactRole) : List String :=
     | .llmProof => ["set_option"]
     | .generated => defaultForbiddenSyntaxSymbols
     | _ => []
-  defaultForbiddenSyntaxSymbols.filter fun symbol => !(permitted.contains symbol)
+  let forbidden := defaultForbiddenSyntaxSymbols.filter fun symbol => !(permitted.contains symbol)
+  match role with
+  | .llmImplementation | .llmProof => "PddHttp.include_openapi_spec" :: forbidden
+  | _ => forbidden
 
 def ProjectSourcePolicy.checkGeneratedClassification
     (_policy : ProjectSourcePolicy)
